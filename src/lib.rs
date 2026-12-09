@@ -422,7 +422,10 @@ fn expression_evals_packed(
             .into_u256();
     }
     let ret1 = expressions_word;
-    let ret2 = (acc - 0x20) as usize;
+    // A block with no expressions makes no progress: callers would spin on it.
+    let ret2 = acc.checked_sub(0x20).ok_or(VerifyError::KeyError {
+        message: "expression_evals_packed found a code block with no expressions".to_string(),
+    })? as usize;
 
     Ok((ret0, ret1, ProcessOutput::Index(ret2)))
 }
@@ -1198,6 +1201,17 @@ fn coeff_computations(
     let coeff_len = lsb8(&coeff_len_data);
     let ret = coeff_len_data >> 8;
 
+    // coeff_data packs 3 * coeff_len 16-bit pointers into one word, so at most 5 points fit.
+    // The Solidity verifier does not revert beyond that: the pointers past bit 256 decode as 0,
+    // so it computes garbage coefficients and no honest proof can verify.
+    if coeff_len > 5 {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "coeff_len ({coeff_len}) exceeds the 5 points a coeff_data word can encode"
+            ),
+        });
+    }
+
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to load vka_end from memory."),
     );
@@ -1437,6 +1451,16 @@ fn multi_rot_set(
     Ok((r_eval, ptr as usize))
 }
 
+// Number of commitments in an MSM whose points run from mptr down to mptr_end.
+// A reversed range would wrap into a huge scalar vector.
+fn msm_len(mptr: usize, mptr_end: usize) -> Result<usize, VerifyError> {
+    mptr.checked_sub(mptr_end)
+        .map(|d| d / 0x40 + 1)
+        .ok_or_else(|| VerifyError::KeyError {
+            message: format!("MSM range end (0x{mptr_end:x}) is above its start (0x{mptr:x})"),
+        })
+}
+
 // Initial phase of computations in preparation for the pairing check.
 fn pairing_input_computations_first<H: CurveHooks>(
     memory: &mut [u8],
@@ -1487,7 +1511,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = msm_len(mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1527,7 +1551,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = msm_len(mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1753,7 +1777,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = msm_len(mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1793,7 +1817,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = msm_len(mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =

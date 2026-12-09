@@ -672,6 +672,68 @@ mod reject {
     }
 
     #[rstest]
+    fn a_vka_with_an_empty_gate_code_block(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Max out the gate computations length and zero the first code block word.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x065c..0x0660].copy_from_slice(&[0xff, 0xff, 0xff, 0xe0]);
+        invalid_vka[0x0660..0x0680].fill(0);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "expression_evals_packed failed. Cause: {:?}",
+                    VerifyError::KeyError {
+                        message: "expression_evals_packed found a code block with no expressions"
+                            .to_string()
+                    }
+                )
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_with_a_reversed_msm_range(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Swap mptr (0x06a0) and mptr_end (0x04a0) of the first pairing-input MSM.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x09b4..0x09b8].copy_from_slice(&[0x06, 0xa0, 0x04, 0xa0]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "MSM range end (0x6a0) is above its start (0x4a0)".to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_with_a_coeff_len_above_5(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The first rotation set has 1 point; claim 6 instead.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x083e] = 6;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "coeff_len (6) exceeds the 5 points a coeff_data word can encode"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],
         _valid_raw_proof_alt: [u8; 4192],
