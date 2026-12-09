@@ -1285,6 +1285,18 @@ fn coeff_computations(
     Ok(ret)
 }
 
+// Each proof evaluation is opened exactly once here, so a VKA asking for more than num_evals
+// reads is bogus; the Solidity verifier only relies on gas to bound this.
+fn charge_eval(remaining_evals: &mut u32) -> Result<(), VerifyError> {
+    *remaining_evals = remaining_evals
+        .checked_sub(1)
+        .ok_or(VerifyError::KeyError {
+            message: "r_evals computation reads more evaluations than the proof holds".to_string(),
+        })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn r_evals_computation(
     memory: &mut [u8],
     raw_proof: &[u8],
@@ -1293,6 +1305,7 @@ fn r_evals_computation(
     zeta: Fr,
     quotient_eval: Fr,
     coeff_ptr: u32,
+    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     let mut r_evals_data = mload(memory, r_evals_data_ptr)
         .map_err(|e| VerifyError::KeyError {
@@ -1313,6 +1326,7 @@ fn r_evals_computation(
                 zeta,
                 quotient_eval,
                 coeff_ptr,
+                remaining_evals,
             )?;
             Ok((ret0, ret1))
         }
@@ -1326,6 +1340,7 @@ fn r_evals_computation(
                 rot_len,
                 zeta,
                 coeff_ptr,
+                remaining_evals,
             )?;
             Ok((ret0, ret1))
         }
@@ -1342,6 +1357,7 @@ fn single_rot_set(
     zeta: Fr,
     quotient_eval: Fr,
     coeff_ptr: u32,
+    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     let coeff = mload(memory, coeff_ptr)
         .map_err(|e| VerifyError::KeyError {
@@ -1349,6 +1365,7 @@ fn single_rot_set(
         })?
         .into_fr();
     let mut r_eval = Fr::ZERO;
+    charge_eval(remaining_evals)?;
     r_eval += coeff
         * load_from_proof(raw_proof, lsb16(&r_evals_data) as u32)
             .map_err(|e| VerifyError::InvalidProofError {
@@ -1364,6 +1381,7 @@ fn single_rot_set(
             r_evals_data >>= 8;
             if eval_group_len != 0x0 {
                 for _ in 0..eval_group_len {
+                    charge_eval(remaining_evals)?;
                     r_eval = r_eval * zeta
                         + coeff
                             * load_from_proof(raw_proof, (lsb16(&r_evals_data)) as u32)
@@ -1378,6 +1396,7 @@ fn single_rot_set(
                 r_evals_data >>= 16;
                 let mptr_end = lsb16(&r_evals_data);
                 while mptr_end < mptr {
+                    charge_eval(remaining_evals)?;
                     r_eval = r_eval * zeta
                         + coeff
                             * load_from_proof(raw_proof, mptr as u32)
@@ -1411,6 +1430,7 @@ fn multi_rot_set(
     rot_len: u32,
     zeta: Fr,
     coeff_ptr: u32,
+    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     if rot_len == 0 {
         return Err(VerifyError::KeyError {
@@ -1421,6 +1441,7 @@ fn multi_rot_set(
     for i in 0..num_words {
         while !r_evals_data.is_zero() {
             for j in (0..rot_len).step_by(0x20) {
+                charge_eval(remaining_evals)?;
                 r_eval += mload(memory, coeff_ptr + j)
                     .map_err(|e| VerifyError::KeyError {
                         message: format!("multi_rot_set failed to load from memory. Cause: {e}"),
@@ -2918,6 +2939,10 @@ fn perform_r_evals_computations(
             message: format!("Unable to load quotient_eval from memory. Cause: {e}"),
         })?
         .into_fr();
+    let mut remaining_evals = mload_u32(memory, (VKA_OFFSET + 0x60 + MEMORY_OFFSET) as u32)
+        .map_err(|e| VerifyError::KeyError {
+            message: format!("Unable to parse num_evals from VKA as an u32. Cause: {e}"),
+        })?;
     let mut not_first = false;
     let mut r_eval: Fr;
     while i < end_ptr_packed_lens {
@@ -2930,6 +2955,7 @@ fn perform_r_evals_computations(
                 zeta,
                 quotient_eval,
                 coeff_ptr as u32,
+                &mut remaining_evals,
             )?;
             coeff_ptr += lsb8(&r_evals_meta_data);
             r_evals_meta_data >>= 8;

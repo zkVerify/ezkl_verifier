@@ -734,6 +734,26 @@ mod reject {
     }
 
     #[rstest]
+    fn a_vka_whose_r_evals_read_more_evaluations_than_the_proof_holds(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Stretch an r_evals range (0x3a4 down to 0x2a4) to start at the last evaluation (0x4c4),
+        // re-reading evaluations already opened elsewhere.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x08f5..0x08f7].copy_from_slice(&[0x04, 0xc4]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "r_evals computation reads more evaluations than the proof holds"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],
         _valid_raw_proof_alt: [u8; 4192],
