@@ -58,6 +58,9 @@ const PROOF_OFFSET: usize = 0x84; // Offset of proof inside the calldata
 const VKA_OFFSET: usize = 0x0; // Offset inside the VKA file itself
 const MEMORY_OFFSET: usize = 5 * 0x20; // Where the VKA starts inside the memory vector
 
+// Halo2 circuits use a handful of user-phase challenges at most; Solidity relies on gas instead.
+const MAX_USER_CHALLENGES: usize = 64;
+
 /// A single public input.
 pub type PublicInput = [u8; PUBS_SIZE];
 pub type Public = [PublicInput];
@@ -135,6 +138,7 @@ fn verify_proof_inner<H: CurveHooks>(
             hash_mptr,
             proof_cptr,
             challenge_mptr,
+            theta_mptr + 0xa0,
             challenge_len_ptr,
             challenge_len_data,
         )?;
@@ -3679,10 +3683,18 @@ fn initialize_memory(
             message: format!("Unable to parse fsm as u32. Cause: {e}").to_string(),
         })? as usize;
     // Set the theta_mptr (vk_mptr + vk_len + challenges_length)
-    let theta_mptr = challenge_mptr
-        + mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
+    let challenges_length =
+        mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
             message: format!("Unable to compute theta_mptr as u32. Cause: {e}").to_string(),
         })? as usize;
+    if !challenges_length.is_multiple_of(0x20) || challenges_length > MAX_USER_CHALLENGES * 0x20 {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "challenges_length (0x{challenges_length:x}) must be a multiple of 0x20 holding at most {MAX_USER_CHALLENGES} challenges"
+            ),
+        });
+    }
+    let theta_mptr = challenge_mptr + challenges_length;
 
     let challenge_len_ptr = VKA_OFFSET + MEMORY_OFFSET + 0x420;
     let mut challenge_len_data = mload(memory, challenge_len_ptr as u32)
@@ -3749,6 +3761,16 @@ fn read_evaluations(
     Ok((proof_cptr, hash_mptr))
 }
 
+// The phases squeeze the user challenges, then theta, beta, gamma, y and x, up to challenge_end.
+fn check_challenge_room(challenge_mptr: usize, challenge_end: usize) -> Result<(), VerifyError> {
+    if challenge_mptr >= challenge_end {
+        return Err(VerifyError::KeyError {
+            message: "VKA phases squeeze more challenges than challenges_length allows".to_string(),
+        });
+    }
+    Ok(())
+}
+
 // Read instances and witness commitments and generate challenges.
 // Returns updated: (hash_mptr, proof_cptr, challenge_mptr)
 #[allow(clippy::too_many_arguments)]
@@ -3761,6 +3783,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
     mut hash_mptr: usize,
     mut proof_cptr: usize,
     mut challenge_mptr: usize,
+    challenge_end: usize,
     mut challenge_len_ptr: usize,
     mut challenge_len_data: U256,
 ) -> Result<(usize, usize, usize), VerifyError> {
@@ -3790,6 +3813,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
             }
 
             // Generate challenges
+            check_challenge_room(challenge_mptr, challenge_end)?;
             (challenge_mptr, hash_mptr) =
                 squeeze_challenge(memory, vka_end, challenge_mptr, hash_mptr).map_err(|_| {
                     VerifyError::OtherError {
@@ -3801,6 +3825,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
             let num_challenges = lsb8(&challenge_len_data);
             challenge_len_data >>= 8;
             for _ in 1..num_challenges {
+                check_challenge_room(challenge_mptr, challenge_end)?;
                 challenge_mptr =
                     squeeze_challenge_cont(memory, vka_end, challenge_mptr).map_err(|_| {
                         VerifyError::OtherError {
@@ -3814,6 +3839,15 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
                 message: format!("Unable to read challenge_len_data from memory. Cause: {e}"),
             })?
             .into_u256();
+    }
+
+    // Solidity does not revert on too few: theta..x would be read from stale slots, so the
+    // transcript diverges and no honest proof can verify.
+    if challenge_mptr != challenge_end {
+        return Err(VerifyError::KeyError {
+            message: "VKA phases squeeze fewer challenges than challenges_length requires"
+                .to_string(),
+        });
     }
 
     Ok((hash_mptr, proof_cptr, challenge_mptr))

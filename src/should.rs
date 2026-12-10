@@ -754,6 +754,66 @@ mod reject {
     }
 
     #[rstest]
+    #[case::too_many(0x0820)]
+    #[case::unaligned(0x0010)]
+    fn a_vka_with_an_invalid_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+        #[case] challenges_length: u16,
+    ) {
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x009e..0x00a0].copy_from_slice(&challenges_length.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "challenges_length (0x{challenges_length:x}) must be a multiple of 0x20 holding at most 64 challenges"
+                )
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_phases_squeeze_more_challenges_than_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The last phase squeezes 2 challenges instead of 1.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x0436] = 2;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "VKA phases squeeze more challenges than challenges_length allows"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_phases_squeeze_fewer_challenges_than_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The first phase squeezes 2 challenges instead of 3.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x043c] = 2;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "VKA phases squeeze fewer challenges than challenges_length requires"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],
         _valid_raw_proof_alt: [u8; 4192],
