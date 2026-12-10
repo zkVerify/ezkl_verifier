@@ -823,8 +823,8 @@ mod reject {
         valid_instances_alt: [PublicInput; 4],
     ) {
         let mut invalid_vka = valid_vka_alt;
-        // fsm: room for the 16-bit pointers B reads on its way.
-        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0880u32.to_be_bytes());
+        // fsm at its cap: room for the 16-bit pointers B reads on its way.
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0020u32.to_be_bytes());
         // Lookup header at 0x1180: reuse the cached table.
         invalid_vka[0x10ff] = 0;
         // Two inputs: A = [1 word, 0x04, 0 var words], B = [1 word, 0x04, 0x8c var words].
@@ -849,7 +849,7 @@ mod reject {
         valid_instances_alt: [PublicInput; 4],
     ) {
         let mut invalid_vka = valid_vka_alt;
-        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0880u32.to_be_bytes());
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0020u32.to_be_bytes());
         // Switch the lookups to the non-mv path.
         invalid_vka[0x10dd] = 1;
         // Lookup header at 0x1180: new table, every proof offset 0x0d64.
@@ -869,6 +869,29 @@ mod reject {
             verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
             VerifyError::KeyError {
                 message: "lookup_input_accum found a lookup with no var words".to_string()
+            }
+        );
+    }
+
+    // The main vector's transcript is smaller than 0x10000, so the cap is 0x10020.
+    #[rstest]
+    #[case::just_above_the_cap(0x0001_0040)]
+    #[case::four_gigabytes(0xffff_ffff)]
+    fn a_vka_with_an_fsm_above_the_addressable_scratch(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+        #[case] fsm: u32,
+    ) {
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x3c..0x40].copy_from_slice(&fsm.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "fsm (0x{fsm:x}) exceeds the 0x10020 bytes of addressable scratch"
+                )
             }
         );
     }

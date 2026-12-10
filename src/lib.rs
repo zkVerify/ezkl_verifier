@@ -126,7 +126,7 @@ fn verify_proof_inner<H: CurveHooks>(
         num_words,
         num_evals,
         challenge_len_data,
-    ) = initialize_memory(memory, vka_end)?;
+    ) = initialize_memory(memory, vka_end, raw_proof.len(), pubs.len())?;
 
     (hash_mptr, proof_cptr, challenge_mptr) =
         read_instances_and_witness_commitments_and_generate_challenges::<H>(
@@ -3692,6 +3692,8 @@ fn pairing_check<H: CurveHooks>(memory: &mut [u8], theta_mptr: usize) -> Result<
 fn initialize_memory(
     memory: &mut Vec<u8>,
     vka_end: usize,
+    proof_len: usize,
+    num_pubs: usize,
 ) -> Result<(usize, usize, usize, usize, u64, U256), VerifyError> {
     // copy the vka_digest to the vka_end location
     memory.extend_from_slice(
@@ -3699,10 +3701,20 @@ fn initialize_memory(
     );
 
     // let proof_cptr := proof.offset
-    let challenge_mptr = vka_end
-        + mload_u32(memory, (VKA_OFFSET + 0xc0) as u32).map_err(|e| VerifyError::KeyError {
-            message: format!("Unable to parse fsm as u32. Cause: {e}").to_string(),
-        })? as usize;
+    let fsm = mload_u32(memory, (VKA_OFFSET + 0xc0) as u32).map_err(|e| VerifyError::KeyError {
+        message: format!("Unable to parse fsm as u32. Cause: {e}").to_string(),
+    })? as usize;
+    // fsm reserves scratch above vka_end: the transcript (digest, instances, proof), or scratch the
+    // VKA reaches through 16-bit pointers. More is unaddressable, and only grows memory.
+    let max_fsm = (0x10000 + 0x20).max(0x20 + 0x20 * num_pubs + proof_len);
+    if fsm > max_fsm {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "fsm (0x{fsm:x}) exceeds the 0x{max_fsm:x} bytes of addressable scratch"
+            ),
+        });
+    }
+    let challenge_mptr = vka_end + fsm;
     // Set the theta_mptr (vk_mptr + vk_len + challenges_length)
     let challenges_length =
         mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
