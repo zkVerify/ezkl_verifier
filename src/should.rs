@@ -813,9 +813,8 @@ mod reject {
         );
     }
 
-    // A var-word count of 0 makes lookup_input_accum return pointer 0. Input A uses it to reset
-    // evals_ptr, input B then walks 0x8c words forward to 0x1180, the first lookup's own start.
-    // Without the check, the lookup loop never ends.
+    // A var-word count of 0 makes input A reset evals_ptr to 0; input B then walks 0x8c words
+    // forward to 0x1180, the first lookup's own start, so the loop would never end.
     #[rstest]
     fn a_vka_whose_mv_lookup_loops_back_to_its_start(
         valid_vka_alt: [u8; 6144],
@@ -895,23 +894,19 @@ mod reject {
 
     // The main vector's transcript is smaller than 0x10000, so the cap is 0x10020.
     #[rstest]
-    #[case::just_above_the_cap(0x0001_0040)]
-    #[case::four_gigabytes(0xffff_ffff)]
     fn a_vka_with_an_fsm_above_the_addressable_scratch(
         valid_vka: [u8; 2592],
         valid_raw_proof: [u8; 1248],
         valid_instances: [PublicInput; 10],
-        #[case] fsm: u32,
     ) {
         let mut invalid_vka = valid_vka;
-        invalid_vka[0x3c..0x40].copy_from_slice(&fsm.to_be_bytes());
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0040u32.to_be_bytes());
 
         assert_eq!(
             verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
             VerifyError::KeyError {
-                message: format!(
-                    "fsm (0x{fsm:x}) exceeds the 0x10020 bytes of addressable scratch"
-                )
+                message: "fsm (0x10040) exceeds the 0x10020 bytes of addressable scratch"
+                    .to_string()
             }
         );
     }

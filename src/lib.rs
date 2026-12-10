@@ -170,7 +170,14 @@ fn verify_proof_inner<H: CurveHooks>(
     compute_lagrange_and_instance_evaluation(memory, pubs, theta_mptr)?;
     perform_quotient_evaluation(memory, raw_proof, vka_end, theta_mptr)?;
     compute_quotient_commitment::<H>(memory, raw_proof, vka_end, theta_mptr)?;
-    compute_pairing_lhs_and_rhs::<H>(memory, raw_proof, vka_end, theta_mptr)?;
+    // read_evaluations checked num_evals is addressable, so the word count fits a usize.
+    compute_pairing_lhs_and_rhs::<H>(
+        memory,
+        raw_proof,
+        vka_end,
+        theta_mptr,
+        (num_evals / 0x20) as usize,
+    )?;
     random_linear_combine_with_accumulator::<H>(memory, vka_end, theta_mptr)?;
 
     pairing_check::<H>(memory, theta_mptr)
@@ -427,7 +434,7 @@ fn expression_evals_packed(
     }
     let ret1 = expressions_word;
     // A block with no expressions makes no progress: callers would spin on it.
-    let ret2 = acc.checked_sub(0x20).ok_or(VerifyError::KeyError {
+    let ret2 = acc.checked_sub(0x20).ok_or_else(|| VerifyError::KeyError {
         message: "expression_evals_packed found a code block with no expressions".to_string(),
     })? as usize;
 
@@ -820,9 +827,8 @@ fn mv_lookup_evals(
     // outer inputs len, stored in the first input expression word
     let outer_inputs_len = lsb16(&input_expression);
     input_expression >>= 16;
-    // halo2 adds an input to an mv lookup only while its degree (>= 3 + inputs) fits the circuit
-    // degree j, and the proof holds j - 1 quotient commitments; this also bounds the n^2 loop below.
-    // Solidity computes garbage for an empty or unaligned length.
+    // An mv lookup's degree (>= 3 + inputs) fits the circuit degree j, and the proof holds j - 1
+    // quotient commitments; this also bounds the n^2 loop below.
     let max_inputs = (raw_proof.len() / 0x40).saturating_sub(2);
     if outer_inputs_len == 0
         || !outer_inputs_len.is_multiple_of(0x20)
@@ -1226,9 +1232,8 @@ fn coeff_computations(
     let coeff_len = lsb8(&coeff_len_data);
     let ret = coeff_len_data >> 8;
 
-    // coeff_data packs 3 * coeff_len 16-bit pointers into one word, so at most 5 points fit.
-    // The Solidity verifier does not revert beyond that: the pointers past bit 256 decode as 0,
-    // so it computes garbage coefficients and no honest proof can verify.
+    // coeff_data packs 3 * coeff_len 16-bit pointers into one word, so at most 5 points fit; past
+    // that Solidity decodes 0 pointers and computes garbage.
     if coeff_len > 5 {
         return Err(VerifyError::KeyError {
             message: format!(
@@ -1310,27 +1315,37 @@ fn coeff_computations(
     Ok(ret)
 }
 
-// Each proof evaluation is opened exactly once here, so a VKA asking for more than num_evals
-// reads is bogus; the Solidity verifier only relies on gas to bound this.
-fn charge_eval(remaining_evals: &mut u32) -> Result<(), VerifyError> {
-    *remaining_evals = remaining_evals
-        .checked_sub(1)
-        .ok_or(VerifyError::KeyError {
-            message: "r_evals computation reads more evaluations than the proof holds".to_string(),
-        })?;
-    Ok(())
+// The proof evaluations, each of which the r_evals computation opens exactly once.
+struct ProofEvals<'a> {
+    raw_proof: &'a [u8],
+    remaining: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl ProofEvals<'_> {
+    fn load(&mut self, ptr: u32, context: &str) -> Result<Fr, VerifyError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| VerifyError::KeyError {
+                message: "r_evals computation reads more evaluations than the proof holds"
+                    .to_string(),
+            })?;
+        load_from_proof(self.raw_proof, ptr)
+            .map(|word| word.into_fr())
+            .map_err(|e| VerifyError::InvalidProofError {
+                message: format!("{context}. Cause: {e}"),
+            })
+    }
+}
+
 fn r_evals_computation(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     rot_len: u32,
     r_evals_data_ptr: u32,
     zeta: Fr,
     quotient_eval: Fr,
     coeff_ptr: u32,
-    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     let mut r_evals_data = mload(memory, r_evals_data_ptr)
         .map_err(|e| VerifyError::KeyError {
@@ -1344,28 +1359,26 @@ fn r_evals_computation(
         0x20 => {
             let (ret0, ret1) = single_rot_set(
                 memory,
-                raw_proof,
+                evals,
                 r_evals_data,
                 r_evals_data_ptr,
                 num_words,
                 zeta,
                 quotient_eval,
                 coeff_ptr,
-                remaining_evals,
             )?;
             Ok((ret0, ret1))
         }
         _ => {
             let (ret0, ret1) = multi_rot_set(
                 memory,
-                raw_proof,
+                evals,
                 r_evals_data,
                 r_evals_data_ptr,
                 num_words,
                 rot_len,
                 zeta,
                 coeff_ptr,
-                remaining_evals,
             )?;
             Ok((ret0, ret1))
         }
@@ -1375,14 +1388,13 @@ fn r_evals_computation(
 #[allow(clippy::too_many_arguments)]
 fn single_rot_set(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     mut r_evals_data: U256,
     mut ptr: u32,
     num_words: u32,
     zeta: Fr,
     quotient_eval: Fr,
     coeff_ptr: u32,
-    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     let coeff = mload(memory, coeff_ptr)
         .map_err(|e| VerifyError::KeyError {
@@ -1390,13 +1402,7 @@ fn single_rot_set(
         })?
         .into_fr();
     let mut r_eval = Fr::ZERO;
-    charge_eval(remaining_evals)?;
-    r_eval += coeff
-        * load_from_proof(raw_proof, lsb16(&r_evals_data) as u32)
-            .map_err(|e| VerifyError::InvalidProofError {
-                message: format!("single_rot_set failed. Cause: {e}"),
-            })?
-            .into_fr();
+    r_eval += coeff * evals.load(lsb16(&r_evals_data) as u32, "single_rot_set failed")?;
     r_evals_data >>= 16;
     r_eval *= zeta;
     r_eval += coeff * quotient_eval;
@@ -1406,14 +1412,9 @@ fn single_rot_set(
             r_evals_data >>= 8;
             if eval_group_len != 0x0 {
                 for _ in 0..eval_group_len {
-                    charge_eval(remaining_evals)?;
                     r_eval = r_eval * zeta
                         + coeff
-                            * load_from_proof(raw_proof, (lsb16(&r_evals_data)) as u32)
-                                .map_err(|e| VerifyError::InvalidProofError {
-                                    message: format!("single_rot_set failed. Cause: {e}"),
-                                })?
-                                .into_fr();
+                            * evals.load(lsb16(&r_evals_data) as u32, "single_rot_set failed")?;
                     r_evals_data >>= 16;
                 }
             } else {
@@ -1421,14 +1422,8 @@ fn single_rot_set(
                 r_evals_data >>= 16;
                 let mptr_end = lsb16(&r_evals_data);
                 while mptr_end < mptr {
-                    charge_eval(remaining_evals)?;
-                    r_eval = r_eval * zeta
-                        + coeff
-                            * load_from_proof(raw_proof, mptr as u32)
-                                .map_err(|e| VerifyError::InvalidProofError {
-                                    message: format!("single_rot_set failed. Cause: {e}"),
-                                })?
-                                .into_fr();
+                    r_eval =
+                        r_eval * zeta + coeff * evals.load(mptr as u32, "single_rot_set failed")?;
                     mptr -= 0x20;
                 }
                 r_evals_data >>= 16;
@@ -1448,14 +1443,13 @@ fn single_rot_set(
 #[allow(clippy::too_many_arguments)]
 fn multi_rot_set(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     mut r_evals_data: U256,
     mut ptr: u32,
     num_words: u32,
     rot_len: u32,
     zeta: Fr,
     coeff_ptr: u32,
-    remaining_evals: &mut u32,
 ) -> Result<(Fr, usize), VerifyError> {
     if rot_len == 0 {
         return Err(VerifyError::KeyError {
@@ -1466,17 +1460,15 @@ fn multi_rot_set(
     for i in 0..num_words {
         while !r_evals_data.is_zero() {
             for j in (0..rot_len).step_by(0x20) {
-                charge_eval(remaining_evals)?;
                 r_eval += mload(memory, coeff_ptr + j)
                     .map_err(|e| VerifyError::KeyError {
                         message: format!("multi_rot_set failed to load from memory. Cause: {e}"),
                     })?
                     .into_fr()
-                    * load_from_proof(raw_proof, lsb16(&r_evals_data) as u32)
-                        .map_err(|e| VerifyError::InvalidProofError {
-                            message: format!("multi_rot_set failed to load from proof. Cause: {e}"),
-                        })?
-                        .into_fr();
+                    * evals.load(
+                        lsb16(&r_evals_data) as u32,
+                        "multi_rot_set failed to load from proof",
+                    )?;
                 r_evals_data >>= 16;
             }
             // Only on the last index do we NOT execute this if block.
@@ -1497,25 +1489,46 @@ fn multi_rot_set(
     Ok((r_eval, ptr as usize))
 }
 
-// Number of commitments in an MSM whose points run from mptr down to mptr_end.
-// A reversed range would wrap into a huge scalar vector.
-fn msm_len(mptr: usize, mptr_end: usize) -> Result<usize, VerifyError> {
-    mptr.checked_sub(mptr_end)
-        .map(|d| d / 0x40 + 1)
-        .ok_or_else(|| VerifyError::KeyError {
-            message: format!("MSM range end (0x{mptr_end:x}) is above its start (0x{mptr:x})"),
-        })
-}
-
 // BDFG21 pairs each queried commitment once, and each has an evaluation in the proof except the
-// quotient point; the Solidity verifier only relies on gas to bound this.
+// quotient point.
 fn charge_points(remaining_points: &mut usize, n: usize) -> Result<(), VerifyError> {
     *remaining_points = remaining_points
         .checked_sub(n)
-        .ok_or(VerifyError::KeyError {
+        .ok_or_else(|| VerifyError::KeyError {
             message: "pairing input uses more points than the proof has evaluations".to_string(),
         })?;
     Ok(())
+}
+
+// Charges and returns the number of commitments in an MSM whose points run from mptr down to
+// mptr_end. A reversed range would wrap into a huge scalar vector.
+fn charge_msm(
+    remaining_points: &mut usize,
+    mptr: usize,
+    mptr_end: usize,
+) -> Result<usize, VerifyError> {
+    let num_commitments = mptr
+        .checked_sub(mptr_end)
+        .map(|d| d / 0x40 + 1)
+        .ok_or_else(|| VerifyError::KeyError {
+            message: format!("MSM range end (0x{mptr_end:x}) is above its start (0x{mptr:x})"),
+        })?;
+    charge_points(remaining_points, (num_commitments - 1).max(1))?;
+    Ok(num_commitments)
+}
+
+// A pair of commitments costs two points, except at the quotient (ptr_loc 0x02).
+fn charge_commitment(
+    remaining_points: &mut usize,
+    ptr_loc: usize,
+    comm_len: usize,
+) -> Result<(), VerifyError> {
+    let points = if ptr_loc != 0x02 && comm_len == 2 {
+        2
+    } else {
+        1
+    };
+    charge_points(remaining_points, points)
 }
 
 // Initial phase of computations in preparation for the pairing check.
@@ -1569,8 +1582,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = msm_len(mptr, mptr_end)?;
-                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1610,8 +1622,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = msm_len(mptr, mptr_end)?;
-                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1658,12 +1669,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
-                    let points = if ptr_loc != 0x02 && comm_len == 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    charge_points(remaining_points, points)?;
+                    charge_commitment(remaining_points, ptr_loc, comm_len)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
@@ -1844,8 +1850,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = msm_len(mptr, mptr_end)?;
-                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1885,8 +1890,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = msm_len(mptr, mptr_end)?;
-                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1933,12 +1937,7 @@ fn pairing_input_computations<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
-                    let points = if ptr_loc != 0x02 && comm_len == 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    charge_points(remaining_points, points)?;
+                    charge_commitment(remaining_points, ptr_loc, comm_len)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
@@ -2968,6 +2967,7 @@ fn perform_r_evals_computations(
     theta_mptr: usize,
     mut pcs_ptr: usize,
     mut coeff_ptr: usize,
+    num_evals: usize,
 ) -> Result<usize, VerifyError> {
     let mut r_evals_meta_data = mload(memory, pcs_ptr as u32)
         .map_err(|e| VerifyError::KeyError {
@@ -2993,23 +2993,22 @@ fn perform_r_evals_computations(
             message: format!("Unable to load quotient_eval from memory. Cause: {e}"),
         })?
         .into_fr();
-    let mut remaining_evals = mload_u32(memory, (VKA_OFFSET + 0x60 + MEMORY_OFFSET) as u32)
-        .map_err(|e| VerifyError::KeyError {
-            message: format!("Unable to parse num_evals from VKA as an u32. Cause: {e}"),
-        })?;
+    let mut evals = ProofEvals {
+        raw_proof,
+        remaining: num_evals,
+    };
     let mut not_first = false;
     let mut r_eval: Fr;
     while i < end_ptr_packed_lens {
         while !r_evals_meta_data.is_zero() {
             (r_eval, pcs_ptr) = r_evals_computation(
                 memory,
-                raw_proof,
+                &mut evals,
                 lsb8(&r_evals_meta_data) as u32,
                 pcs_ptr as u32,
                 zeta,
                 quotient_eval,
                 coeff_ptr as u32,
-                &mut remaining_evals,
             )?;
             coeff_ptr += lsb8(&r_evals_meta_data);
             r_evals_meta_data >>= 8;
@@ -3183,6 +3182,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     vka_end: usize,
     theta_mptr: usize,
     mut pcs_ptr: usize,
+    num_evals: usize,
 ) -> Result<(), VerifyError> {
     let mut nu = mload(memory, theta_mptr as u32 + 0xC0)
         .map_err(|e| VerifyError::KeyError {
@@ -3210,12 +3210,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     let mut i = pcs_ptr;
     pcs_ptr = end_ptr_packed_lens;
     let mut first = true;
-    let num_evals = mload_u32(memory, (VKA_OFFSET + 0x60 + MEMORY_OFFSET) as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!("Unable to parse num_evals from VKA as an u32. Cause: {e}"),
-        }
-    })?;
-    let mut remaining_points = num_evals as usize + 1;
+    let mut remaining_points = num_evals + 1;
 
     while i < end_ptr_packed_lens {
         while !pairing_input_meta_data.is_zero() {
@@ -3477,6 +3472,7 @@ fn compute_pairing_lhs_and_rhs<H: CurveHooks>(
     raw_proof: &[u8],
     vka_end: usize,
     theta_mptr: usize,
+    num_evals: usize,
 ) -> Result<(), VerifyError> {
     let mut pcs_ptr =
         mload_u32(memory, 0x03a0 + VKA_OFFSET as u32 + MEMORY_OFFSET as u32).map_err(|e| {
@@ -3490,12 +3486,15 @@ fn compute_pairing_lhs_and_rhs<H: CurveHooks>(
     pcs_ptr = perform_vanishing_computations(memory, vka_end, theta_mptr, pcs_ptr)?;
     pcs_ptr = perform_coeff_computations(memory, pcs_ptr)?;
     pcs_ptr = perform_normalized_coeff_computations(memory, vka_end, pcs_ptr)?;
-    pcs_ptr =
-        perform_r_evals_computations(memory, raw_proof, vka_end, theta_mptr, pcs_ptr, coeff_ptr)?;
+    pcs_ptr = perform_r_evals_computations(
+        memory, raw_proof, vka_end, theta_mptr, pcs_ptr, coeff_ptr, num_evals,
+    )?;
     pcs_ptr = perform_coeff_sums_computation(memory, vka_end, pcs_ptr)?;
     pcs_ptr = perform_r_eval_computation(memory, vka_end, theta_mptr, pcs_ptr)?;
 
-    perform_pairing_input_computations::<H>(memory, raw_proof, vka_end, theta_mptr, pcs_ptr)?;
+    perform_pairing_input_computations::<H>(
+        memory, raw_proof, vka_end, theta_mptr, pcs_ptr, num_evals,
+    )?;
 
     Ok(())
 }
@@ -3741,7 +3740,7 @@ fn initialize_memory(
 
     // let proof_cptr := proof.offset
     let fsm = mload_u32(memory, (VKA_OFFSET + 0xc0) as u32).map_err(|e| VerifyError::KeyError {
-        message: format!("Unable to parse fsm as u32. Cause: {e}").to_string(),
+        message: format!("Unable to parse fsm as u32. Cause: {e}"),
     })? as usize;
     // fsm reserves scratch above vka_end: the transcript (digest, instances, proof), or scratch the
     // VKA reaches through 16-bit pointers. More is unaddressable, and only grows memory.
@@ -3757,7 +3756,7 @@ fn initialize_memory(
     // Set the theta_mptr (vk_mptr + vk_len + challenges_length)
     let challenges_length =
         mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
-            message: format!("Unable to compute theta_mptr as u32. Cause: {e}").to_string(),
+            message: format!("Unable to parse challenges_length as u32. Cause: {e}"),
         })? as usize;
     if !challenges_length.is_multiple_of(0x20) || challenges_length > MAX_USER_CHALLENGES * 0x20 {
         return Err(VerifyError::KeyError {
