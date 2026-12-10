@@ -649,6 +649,33 @@ mod reject {
     }
 
     #[rstest]
+    #[case::acc("ec_add_acc", ec_add_acc::<()>)]
+    #[case::tmp("ec_add_tmp", ec_add_tmp::<()>)]
+    fn an_ec_add_with_a_non_canonical_coordinate(
+        #[case] name: &str,
+        #[case] ec_add: fn(&mut [u8], &EVMWord, &EVMWord) -> Result<(), String>,
+    ) {
+        use crate::utils::IntoBEBytes32;
+        use ark_ff::BigInteger;
+
+        // vka_end = 0x60; both accumulator slots hold (0, 0), the point at infinity.
+        let mut memory = vec![0u8; 0x60 + 0xc0];
+        memory[0x5f] = 0x60;
+        let y = U256::from(2u64).into_be_bytes32();
+        let mut x = U256::from(1u64);
+        assert!(ec_add(&mut memory, &x.into_be_bytes32(), &y).is_ok());
+
+        // (1 + q, 2) re-encodes the generator (1, 2) non-canonically.
+        assert!(!x.add_with_carry(&Fq::MODULUS));
+        assert_eq!(
+            ec_add(&mut memory, &x.into_be_bytes32(), &y).unwrap_err(),
+            format!(
+                "{name} encountered an invalid G1 point. Cause: Coordinate is not reduced modulo the base field."
+            )
+        );
+    }
+
+    #[rstest]
     #[case::below_the_halo2_minimum(5)]
     #[case::above_the_number_of_evaluations(21)]
     fn a_vka_with_an_out_of_range_num_neg_lagranges(
@@ -692,6 +719,27 @@ mod reject {
                             .to_string()
                     }
                 )
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::rounding_down_drops_a_commitment(0x04c0)]
+    #[case::rounding_down_used_to_verify(0x0480)]
+    fn a_vka_with_an_unaligned_msm_range(
+        #[case] mptr_end: u16,
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Move mptr_end of the first pairing-input MSM away from 0x04a0.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x09b4..0x09b6].copy_from_slice(&mptr_end.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!("MSM range from 0x6a0 to {mptr_end:#x} is not a multiple of 0x40")
             }
         );
     }

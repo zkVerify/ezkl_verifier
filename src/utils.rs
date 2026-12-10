@@ -321,3 +321,11 @@ pub(crate) fn to_hex_string(data: &[u8]) -> String {
     let hex_string: String = data.iter().map(|b| format!("{b:02x}")).collect();
     format!("0x{hex_string}")
 }
+
+// Parse a G1 point given as two separate coordinate words.
+pub(crate) fn read_g1_words<H: CurveHooks>(x: &EVMWord, y: &EVMWord) -> Result<G1<H>, GroupError> {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(x);
+    buf[32..].copy_from_slice(y);
+    read_g1(&buf, 0)
+}
