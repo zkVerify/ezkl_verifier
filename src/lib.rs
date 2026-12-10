@@ -450,6 +450,13 @@ fn lookup_input_accum(
     expressions_word >>= 8;
     // Number of words the mptr vars for the accumulator evaluations shifted up by one
     let num_words_vars = 0x20 * lsb8(&expressions_word);
+    // The generator counts the word holding the 0x04 flag, so 0 never occurs. Solidity would return
+    // ret0 = 0 and send the caller back to address 0: garbage on EVM, a cycle that can hang here.
+    if num_words_vars == 0 {
+        return Err(VerifyError::KeyError {
+            message: "lookup_input_accum found a lookup with no var words".to_string(),
+        });
+    }
     expressions_word >>= 8;
     // Initialize the accumulator with the first value in the vars
     let mut a = mload(memory, lsb16(&expressions_word) as u32)

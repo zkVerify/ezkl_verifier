@@ -813,6 +813,66 @@ mod reject {
         );
     }
 
+    // A var-word count of 0 makes lookup_input_accum return pointer 0. Input A uses it to reset
+    // evals_ptr, input B then walks 0x8c words forward to 0x1180, the first lookup's own start.
+    // Without the check, the lookup loop never ends.
+    #[rstest]
+    fn a_vka_whose_mv_lookup_loops_back_to_its_start(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        // fsm: room for the 16-bit pointers B reads on its way.
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0880u32.to_be_bytes());
+        // Lookup header at 0x1180: reuse the cached table.
+        invalid_vka[0x10ff] = 0;
+        // Two inputs: A = [1 word, 0x04, 0 var words], B = [1 word, 0x04, 0x8c var words].
+        let word = &mut invalid_vka[0x1100..0x1120];
+        word.fill(0);
+        word[30..32].copy_from_slice(&0x0040u16.to_be_bytes());
+        word[27..30].copy_from_slice(&[0x00, 0x04, 0x01]);
+        word[22..25].copy_from_slice(&[0x8c, 0x04, 0x01]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "lookup_input_accum found a lookup with no var words".to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_lookup_loops_back_to_its_start(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0880u32.to_be_bytes());
+        // Switch the lookups to the non-mv path.
+        invalid_vka[0x10dd] = 1;
+        // Lookup header at 0x1180: new table, every proof offset 0x0d64.
+        let header = &mut invalid_vka[0x10e0..0x1100];
+        header.fill(0);
+        header[31] = 1;
+        for b in 0..5 {
+            header[29 - 2 * b..31 - 2 * b].copy_from_slice(&[0x0d, 0x64]);
+        }
+        // The table expression resets evals_ptr (A), the input walks back to 0x1180 (B).
+        let word = &mut invalid_vka[0x1100..0x1120];
+        word.fill(0);
+        word[29..32].copy_from_slice(&[0x00, 0x04, 0x01]);
+        word[24..27].copy_from_slice(&[0x8c, 0x04, 0x01]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "lookup_input_accum found a lookup with no var words".to_string()
+            }
+        );
+    }
+
     #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],
