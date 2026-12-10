@@ -873,6 +873,30 @@ mod reject {
         );
     }
 
+    // The alt proof (4192 bytes) holds at most 4192 / 64 - 2 = 63 inputs per mv lookup.
+    #[rstest]
+    #[case::empty(0x0000)]
+    #[case::unaligned(0x0030)]
+    #[case::more_than_the_proof_allows(0x0800)]
+    fn a_vka_with_an_invalid_mv_lookup_inputs_length(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+        #[case] inputs_len: u16,
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x113e..0x1140].copy_from_slice(&inputs_len.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "mv lookup inputs length (0x{inputs_len:x}) must be a positive multiple of 0x20 holding at most 63 inputs"
+                )
+            }
+        );
+    }
+
     #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],

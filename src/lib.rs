@@ -820,6 +820,20 @@ fn mv_lookup_evals(
     // outer inputs len, stored in the first input expression word
     let outer_inputs_len = lsb16(&input_expression);
     input_expression >>= 16;
+    // halo2 adds an input to an mv lookup only while its degree (>= 3 + inputs) fits the circuit
+    // degree j, and the proof holds j - 1 quotient commitments; this also bounds the n^2 loop below.
+    // Solidity computes garbage for an empty or unaligned length.
+    let max_inputs = (raw_proof.len() / 0x40).saturating_sub(2);
+    if outer_inputs_len == 0
+        || !outer_inputs_len.is_multiple_of(0x20)
+        || outer_inputs_len / 0x20 > max_inputs
+    {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "mv lookup inputs length (0x{outer_inputs_len:x}) must be a positive multiple of 0x20 holding at most {max_inputs} inputs"
+            ),
+        });
+    }
     // shift up the inputs iterator by the free static memory offset of 0xa0
     for j in ((0xa0 + fmp as usize)..(outer_inputs_len + 0xa0 + fmp as usize)).step_by(0x20) {
         // call the expression_evals function to evaluate the input_lines
