@@ -1507,6 +1507,17 @@ fn msm_len(mptr: usize, mptr_end: usize) -> Result<usize, VerifyError> {
         })
 }
 
+// BDFG21 pairs each queried commitment once, and each has an evaluation in the proof except the
+// quotient point; the Solidity verifier only relies on gas to bound this.
+fn charge_points(remaining_points: &mut usize, n: usize) -> Result<(), VerifyError> {
+    *remaining_points = remaining_points
+        .checked_sub(n)
+        .ok_or(VerifyError::KeyError {
+            message: "pairing input uses more points than the proof has evaluations".to_string(),
+        })?;
+    Ok(())
+}
+
 // Initial phase of computations in preparation for the pairing check.
 fn pairing_input_computations_first<H: CurveHooks>(
     memory: &mut [u8],
@@ -1515,6 +1526,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
     mut pcs_ptr: u32,
     mut data: U256,
     theta_mptr: u32,
+    remaining_points: &mut usize,
 ) -> Result<(), VerifyError> {
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to read fmp from memory at this point."),
@@ -1558,6 +1570,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             data >>= 16;
                             let mptr_end = lsb16(&data);
                             let num_commitments = msm_len(mptr, mptr_end)?;
+                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1598,6 +1611,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             data >>= 16;
                             let mptr_end = lsb16(&data);
                             let num_commitments = msm_len(mptr, mptr_end)?;
+                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1644,6 +1658,12 @@ fn pairing_input_computations_first<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
+                    let points = if ptr_loc != 0x02 && comm_len == 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    charge_points(remaining_points, points)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
@@ -1782,6 +1802,7 @@ fn pairing_input_computations<H: CurveHooks>(
     mut pcs_ptr: u32,
     mut data: U256,
     theta_mptr: u32,
+    remaining_points: &mut usize,
 ) -> Result<(), VerifyError> {
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to read fmp from memory at this point."),
@@ -1824,6 +1845,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             data >>= 16;
                             let mptr_end = lsb16(&data);
                             let num_commitments = msm_len(mptr, mptr_end)?;
+                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1864,6 +1886,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             data >>= 16;
                             let mptr_end = lsb16(&data);
                             let num_commitments = msm_len(mptr, mptr_end)?;
+                            charge_points(remaining_points, (num_commitments - 1).max(1))?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1910,6 +1933,12 @@ fn pairing_input_computations<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
+                    let points = if ptr_loc != 0x02 && comm_len == 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    charge_points(remaining_points, points)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
@@ -3181,11 +3210,19 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     let mut i = pcs_ptr;
     pcs_ptr = end_ptr_packed_lens;
     let mut first = true;
+    let num_evals = mload_u32(memory, (VKA_OFFSET + 0x60 + MEMORY_OFFSET) as u32).map_err(|e| {
+        VerifyError::KeyError {
+            message: format!("Unable to parse num_evals from VKA as an u32. Cause: {e}"),
+        }
+    })?;
+    let mut remaining_points = num_evals as usize + 1;
 
     while i < end_ptr_packed_lens {
         while !pairing_input_meta_data.is_zero() {
             let len = lsb8(&pairing_input_meta_data);
             pairing_input_meta_data >>= 8;
+            // Each set's last commitment, and its ec_mul_tmp
+            charge_points(&mut remaining_points, 1)?;
             if first {
                 first = false;
                 let data = mload(memory, pcs_ptr as u32).map_err(|e| VerifyError::KeyError {
@@ -3198,6 +3235,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
                     pcs_ptr as u32,
                     data,
                     theta_mptr as u32,
+                    &mut remaining_points,
                 )?;
                 pcs_ptr += len;
                 continue;
@@ -3212,6 +3250,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
                 pcs_ptr as u32,
                 data,
                 theta_mptr as u32,
+                &mut remaining_points,
             )?;
             pcs_ptr += len;
             let s = mload(memory, set_coeff as u32).map_err(|e| VerifyError::KeyError {

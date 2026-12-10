@@ -873,6 +873,26 @@ mod reject {
         );
     }
 
+    // The alt vector charges 54 points of its 67 + 1 budget, 46 before its last MSM (proof points
+    // 0x644 down to 0x444). Stretching that MSM to end at 0x44 charges 24 instead of 8.
+    #[rstest]
+    fn a_vka_whose_pairing_input_uses_more_points_than_the_proof_has_evaluations(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x17d6..0x17d8].copy_from_slice(&[0x00, 0x44]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "pairing input uses more points than the proof has evaluations"
+                    .to_string()
+            }
+        );
+    }
+
     // The main vector's transcript is smaller than 0x10000, so the cap is 0x10020.
     #[rstest]
     #[case::just_above_the_cap(0x0001_0040)]
