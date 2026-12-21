@@ -625,6 +625,365 @@ mod reject {
     }
 
     #[rstest]
+    fn a_proof_with_a_non_canonical_ec_point(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        use crate::utils::{IntoBEBytes32, IntoU256};
+        use ark_ff::BigInteger;
+
+        // x + q reduces to x, so this re-encodes the same curve point non-canonically.
+        let mut invalid_raw_proof = valid_raw_proof;
+        let x: EVMWord = invalid_raw_proof[0x00..0x20].try_into().unwrap();
+        let mut x = x.into_u256();
+        assert!(!x.add_with_carry(&Fq::MODULUS));
+        invalid_raw_proof[0x00..0x20].copy_from_slice(&x.into_be_bytes32());
+
+        assert_eq!(
+            verify::<()>(&valid_vka, &invalid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::InvalidProofError {
+                message: "Invalid Proof. Unable to read G1 point from proof. Cause: Coordinate is not reduced modulo the base field.".to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::acc("ec_add_acc", ec_add_acc::<()>)]
+    #[case::tmp("ec_add_tmp", ec_add_tmp::<()>)]
+    fn an_ec_add_with_a_non_canonical_coordinate(
+        #[case] name: &str,
+        #[case] ec_add: fn(&mut [u8], &EVMWord, &EVMWord) -> Result<(), String>,
+    ) {
+        use crate::utils::IntoBEBytes32;
+        use ark_ff::BigInteger;
+
+        // vka_end = 0x60; both accumulator slots hold (0, 0), the point at infinity.
+        let mut memory = vec![0u8; 0x60 + 0xc0];
+        memory[0x5f] = 0x60;
+        let y = U256::from(2u64).into_be_bytes32();
+        let mut x = U256::from(1u64);
+        assert!(ec_add(&mut memory, &x.into_be_bytes32(), &y).is_ok());
+
+        // (1 + q, 2) re-encodes the generator (1, 2) non-canonically.
+        assert!(!x.add_with_carry(&Fq::MODULUS));
+        assert_eq!(
+            ec_add(&mut memory, &x.into_be_bytes32(), &y).unwrap_err(),
+            format!(
+                "{name} encountered an invalid G1 point. Cause: Coordinate is not reduced modulo the base field."
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::below_the_halo2_minimum(5)]
+    #[case::above_the_number_of_evaluations(21)]
+    fn a_vka_with_an_out_of_range_num_neg_lagranges(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+        #[case] num_neg_lagranges: u32,
+    ) {
+        // num_evals is 17 in this VKA, so the accepted range is [6, 20].
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x03fc..0x0400].copy_from_slice(&num_neg_lagranges.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "num_neg_lagranges ({num_neg_lagranges}) outside the allowed range [6, 20]"
+                )
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_with_an_empty_gate_code_block(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Max out the gate computations length and zero the first code block word.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x065c..0x0660].copy_from_slice(&[0xff, 0xff, 0xff, 0xe0]);
+        invalid_vka[0x0660..0x0680].fill(0);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "expression_evals_packed failed. Cause: {:?}",
+                    VerifyError::KeyError {
+                        message: "expression_evals_packed found a code block with no expressions"
+                            .to_string()
+                    }
+                )
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::rounding_down_drops_a_commitment(0x04c0)]
+    #[case::rounding_down_used_to_verify(0x0480)]
+    fn a_vka_with_an_unaligned_msm_range(
+        #[case] mptr_end: u16,
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Move mptr_end of the first pairing-input MSM away from 0x04a0.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x09b4..0x09b6].copy_from_slice(&mptr_end.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!("MSM range from 0x6a0 to {mptr_end:#x} is not a multiple of 0x40")
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_with_a_reversed_msm_range(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Swap mptr (0x06a0) and mptr_end (0x04a0) of the first pairing-input MSM.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x09b4..0x09b8].copy_from_slice(&[0x06, 0xa0, 0x04, 0xa0]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "MSM range end (0x6a0) is above its start (0x4a0)".to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_with_a_coeff_len_above_5(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The first rotation set has 1 point; claim 6 instead.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x083e] = 6;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "coeff_len (6) exceeds the 5 points a coeff_data word can encode"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_r_evals_read_more_evaluations_than_the_proof_holds(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // Stretch an r_evals range (0x3a4 down to 0x2a4) to start at the last evaluation (0x4c4),
+        // re-reading evaluations already opened elsewhere.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x08f5..0x08f7].copy_from_slice(&[0x04, 0xc4]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "r_evals computation reads more evaluations than the proof holds"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::too_many(0x0820)]
+    #[case::unaligned(0x0010)]
+    fn a_vka_with_an_invalid_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+        #[case] challenges_length: u16,
+    ) {
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x009e..0x00a0].copy_from_slice(&challenges_length.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "challenges_length (0x{challenges_length:x}) must be a multiple of 0x20 holding at most 64 challenges"
+                )
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_phases_squeeze_more_challenges_than_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The last phase squeezes 2 challenges instead of 1.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x0436] = 2;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "VKA phases squeeze more challenges than challenges_length allows"
+                    .to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_phases_squeeze_fewer_challenges_than_challenges_length(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        // The first phase squeezes 2 challenges instead of 3.
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x043c] = 2;
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "VKA phases squeeze fewer challenges than challenges_length requires"
+                    .to_string()
+            }
+        );
+    }
+
+    // A var-word count of 0 makes input A reset evals_ptr to 0; input B then walks 0x8c words
+    // forward to 0x1180, the first lookup's own start, so the loop would never end.
+    #[rstest]
+    fn a_vka_whose_mv_lookup_loops_back_to_its_start(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        // fsm at its cap: room for the 16-bit pointers B reads on its way.
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0020u32.to_be_bytes());
+        // Lookup header at 0x1180: reuse the cached table.
+        invalid_vka[0x10ff] = 0;
+        // Two inputs: A = [1 word, 0x04, 0 var words], B = [1 word, 0x04, 0x8c var words].
+        let word = &mut invalid_vka[0x1100..0x1120];
+        word.fill(0);
+        word[30..32].copy_from_slice(&0x0040u16.to_be_bytes());
+        word[27..30].copy_from_slice(&[0x00, 0x04, 0x01]);
+        word[22..25].copy_from_slice(&[0x8c, 0x04, 0x01]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "lookup_input_accum found a lookup with no var words".to_string()
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_vka_whose_lookup_loops_back_to_its_start(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0020u32.to_be_bytes());
+        // Switch the lookups to the non-mv path.
+        invalid_vka[0x10dd] = 1;
+        // Lookup header at 0x1180: new table, every proof offset 0x0d64.
+        let header = &mut invalid_vka[0x10e0..0x1100];
+        header.fill(0);
+        header[31] = 1;
+        for b in 0..5 {
+            header[29 - 2 * b..31 - 2 * b].copy_from_slice(&[0x0d, 0x64]);
+        }
+        // The table expression resets evals_ptr (A), the input walks back to 0x1180 (B).
+        let word = &mut invalid_vka[0x1100..0x1120];
+        word.fill(0);
+        word[29..32].copy_from_slice(&[0x00, 0x04, 0x01]);
+        word[24..27].copy_from_slice(&[0x8c, 0x04, 0x01]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "lookup_input_accum found a lookup with no var words".to_string()
+            }
+        );
+    }
+
+    // The alt vector charges 54 points of its 67 + 1 budget, 46 before its last MSM (proof points
+    // 0x644 down to 0x444). Stretching that MSM to end at 0x44 charges 24 instead of 8.
+    #[rstest]
+    fn a_vka_whose_pairing_input_uses_more_points_than_the_proof_has_evaluations(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x17d6..0x17d8].copy_from_slice(&[0x00, 0x44]);
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: "pairing input uses more points than the proof has evaluations"
+                    .to_string()
+            }
+        );
+    }
+
+    // The main vector's transcript is smaller than 0x10000, so the cap is 0x10020.
+    #[rstest]
+    fn a_vka_with_an_fsm_above_the_addressable_scratch(
+        valid_vka: [u8; 2592],
+        valid_raw_proof: [u8; 1248],
+        valid_instances: [PublicInput; 10],
+    ) {
+        let mut invalid_vka = valid_vka;
+        invalid_vka[0x3c..0x40].copy_from_slice(&0x0001_0040u32.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof, &valid_instances).unwrap_err(),
+            VerifyError::KeyError {
+                message: "fsm (0x10040) exceeds the 0x10020 bytes of addressable scratch"
+                    .to_string()
+            }
+        );
+    }
+
+    // The alt proof (4192 bytes) holds at most 4192 / 64 - 2 = 63 inputs per mv lookup.
+    #[rstest]
+    #[case::empty(0x0000)]
+    #[case::unaligned(0x0030)]
+    #[case::more_than_the_proof_allows(0x0800)]
+    fn a_vka_with_an_invalid_mv_lookup_inputs_length(
+        valid_vka_alt: [u8; 6144],
+        valid_raw_proof_alt: [u8; 4192],
+        valid_instances_alt: [PublicInput; 4],
+        #[case] inputs_len: u16,
+    ) {
+        let mut invalid_vka = valid_vka_alt;
+        invalid_vka[0x113e..0x1140].copy_from_slice(&inputs_len.to_be_bytes());
+
+        assert_eq!(
+            verify::<()>(&invalid_vka, &valid_raw_proof_alt, &valid_instances_alt).unwrap_err(),
+            VerifyError::KeyError {
+                message: format!(
+                    "mv lookup inputs length (0x{inputs_len:x}) must be a positive multiple of 0x20 holding at most 63 inputs"
+                )
+            }
+        );
+    }
+
+    #[rstest]
     fn a_proof_whose_length_is_not_a_multiple_of_32(
         valid_vka_alt: [u8; 6144],
         _valid_raw_proof_alt: [u8; 4192],

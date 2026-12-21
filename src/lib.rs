@@ -33,7 +33,9 @@ use alloc::{
 };
 use ark_bn254_ext::CurveHooks;
 use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
-use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, fields::batch_inversion};
+use ark_ff::{
+    AdditiveGroup, BigInteger, FftField, Field, One, PrimeField, fields::batch_inversion,
+};
 use ark_models_ext::bn::{G1Prepared, G2Prepared};
 use core::{iter, ops::BitAnd};
 use sha3::{Digest, Keccak256};
@@ -42,7 +44,7 @@ use crate::{
     constants::{BYTE_FLAG_BITMASK, DELTA, PTR_BITMASK},
     utils::{
         IntoBEBytes32, IntoFr, IntoU256, load_from_proof, lsb8, lsb16, lsb32, mload, mload_u32,
-        read_g1, read_g2, to_hex_string, u32_from_be_tail,
+        read_g1, read_g1_words, read_g2, to_hex_string, u32_from_be_tail,
     },
 };
 
@@ -55,6 +57,9 @@ pub const PUBS_SIZE: usize = 32;
 const PROOF_OFFSET: usize = 0x84; // Offset of proof inside the calldata
 const VKA_OFFSET: usize = 0x0; // Offset inside the VKA file itself
 const MEMORY_OFFSET: usize = 5 * 0x20; // Where the VKA starts inside the memory vector
+
+// Halo2 circuits use a handful of user-phase challenges at most; Solidity relies on gas instead.
+const MAX_USER_CHALLENGES: usize = 64;
 
 /// A single public input.
 pub type PublicInput = [u8; PUBS_SIZE];
@@ -114,9 +119,6 @@ fn verify_proof_inner<H: CurveHooks>(
     })? as usize;
     let mut hash_mptr = vka_end + 0x20;
 
-    // Check valid length of proof
-    // success := and(success, eq(sub(instance_cptr, 0xa4), proof.length))
-
     let (
         theta_mptr,
         mut challenge_mptr,
@@ -124,7 +126,7 @@ fn verify_proof_inner<H: CurveHooks>(
         num_words,
         num_evals,
         challenge_len_data,
-    ) = initialize_memory(memory, vka_end)?;
+    ) = initialize_memory(memory, vka_end, raw_proof.len(), pubs.len())?;
 
     (hash_mptr, proof_cptr, challenge_mptr) =
         read_instances_and_witness_commitments_and_generate_challenges::<H>(
@@ -136,6 +138,7 @@ fn verify_proof_inner<H: CurveHooks>(
             hash_mptr,
             proof_cptr,
             challenge_mptr,
+            theta_mptr + 0xa0,
             challenge_len_ptr,
             challenge_len_data,
         )?;
@@ -143,7 +146,7 @@ fn verify_proof_inner<H: CurveHooks>(
     (proof_cptr, hash_mptr) =
         read_evaluations(memory, raw_proof, proof_cptr, hash_mptr, num_evals)?;
 
-    read_bdfg21_batch_opening_proof_and_generate_challenges::<H>(
+    proof_cptr = read_bdfg21_batch_opening_proof_and_generate_challenges::<H>(
         memory,
         raw_proof,
         vka_end,
@@ -152,12 +155,29 @@ fn verify_proof_inner<H: CurveHooks>(
         proof_cptr,
     )?;
 
+    if proof_cptr - PROOF_OFFSET != raw_proof.len() {
+        return Err(VerifyError::InvalidProofError {
+            message: format!(
+                "Length mismatch: read {} != got {}",
+                proof_cptr - PROOF_OFFSET,
+                raw_proof.len()
+            ),
+        });
+    }
+
     read_accumulator_from_instances(memory)?;
 
     compute_lagrange_and_instance_evaluation(memory, pubs, theta_mptr)?;
     perform_quotient_evaluation(memory, raw_proof, vka_end, theta_mptr)?;
     compute_quotient_commitment::<H>(memory, raw_proof, vka_end, theta_mptr)?;
-    compute_pairing_lhs_and_rhs::<H>(memory, raw_proof, vka_end, theta_mptr)?;
+    // read_evaluations checked num_evals is addressable, so the word count fits a usize.
+    compute_pairing_lhs_and_rhs::<H>(
+        memory,
+        raw_proof,
+        vka_end,
+        theta_mptr,
+        (num_evals / 0x20) as usize,
+    )?;
     random_linear_combine_with_accumulator::<H>(memory, vka_end, theta_mptr)?;
 
     pairing_check::<H>(memory, theta_mptr)
@@ -413,7 +433,10 @@ fn expression_evals_packed(
             .into_u256();
     }
     let ret1 = expressions_word;
-    let ret2 = (acc - 0x20) as usize;
+    // A block with no expressions makes no progress: callers would spin on it.
+    let ret2 = acc.checked_sub(0x20).ok_or_else(|| VerifyError::KeyError {
+        message: "expression_evals_packed found a code block with no expressions".to_string(),
+    })? as usize;
 
     Ok((ret0, ret1, ProcessOutput::Index(ret2)))
 }
@@ -434,6 +457,13 @@ fn lookup_input_accum(
     expressions_word >>= 8;
     // Number of words the mptr vars for the accumulator evaluations shifted up by one
     let num_words_vars = 0x20 * lsb8(&expressions_word);
+    // The generator counts the word holding the 0x04 flag, so 0 never occurs. Solidity would return
+    // ret0 = 0 and send the caller back to address 0: garbage on EVM, a cycle that can hang here.
+    if num_words_vars == 0 {
+        return Err(VerifyError::KeyError {
+            message: "lookup_input_accum found a lookup with no var words".to_string(),
+        });
+    }
     expressions_word >>= 8;
     // Initialize the accumulator with the first value in the vars
     let mut a = mload(memory, lsb16(&expressions_word) as u32)
@@ -477,6 +507,12 @@ fn z_evals(
     mut quotient_eval_numer: Fr,
 ) -> Result<Fr, VerifyError> {
     let mut num_words = lsb16(num_words_packed);
+
+    if num_words == 0 && permutation_z_evals_ptr < perm_z_last_ptr {
+        return Err(VerifyError::KeyError {
+            message: "zero permutation stride in VKA metadata".to_string(),
+        });
+    }
 
     // Initialize the free static memory pointer to store the column evals.
     let ptr = u32_from_be_tail(
@@ -791,10 +827,21 @@ fn mv_lookup_evals(
     // outer inputs len, stored in the first input expression word
     let outer_inputs_len = lsb16(&input_expression);
     input_expression >>= 16;
-    // shift up the inputs iterator by the free static memory offset of 0xa0
-    for j in
-        ((0xa0 + fmp as usize)..(outer_inputs_len as usize + 0xa0 + fmp as usize)).step_by(0x20)
+    // An mv lookup's degree (>= 3 + inputs) fits the circuit degree j, and the proof holds j - 1
+    // quotient commitments; this also bounds the n^2 loop below.
+    let max_inputs = (raw_proof.len() / 0x40).saturating_sub(2);
+    if outer_inputs_len == 0
+        || !outer_inputs_len.is_multiple_of(0x20)
+        || outer_inputs_len / 0x20 > max_inputs
     {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "mv lookup inputs length (0x{outer_inputs_len:x}) must be a positive multiple of 0x20 holding at most {max_inputs} inputs"
+            ),
+        });
+    }
+    // shift up the inputs iterator by the free static memory offset of 0xa0
+    for j in ((0xa0 + fmp as usize)..(outer_inputs_len + 0xa0 + fmp as usize)).step_by(0x20) {
         // call the expression_evals function to evaluate the input_lines
         let ident: Fr;
         (evals_ptr, input_expression, ident) = lookup_expr_evals_packed(
@@ -835,16 +882,15 @@ fn mv_lookup_evals(
                 j = 0x40;
             }
             while j < outer_inputs_len {
-                if i == j {
-                    continue;
+                if i != j {
+                    tmp *= mload(memory, j as u32 + 0xa0 + fmp)
+                        .map_err(|e| VerifyError::KeyError {
+                            message: format!(
+                                "mv_lookup_evals was unable to load data from memory. Cause: {e}"
+                            ),
+                        })?
+                        .into_fr();
                 }
-                tmp *= mload(memory, j as u32 + 0xa0 + fmp)
-                    .map_err(|e| VerifyError::KeyError {
-                        message: format!(
-                            "mv_lookup_evals was unable to load data from memory. Cause: {e}"
-                        ),
-                    })?
-                    .into_fr();
                 j += 0x20;
             }
             rhs += tmp;
@@ -1095,7 +1141,7 @@ fn ec_mul_acc<H: CurveHooks>(memory: &mut [u8], scalar: &Fr) -> Result<(), Strin
 
 // Add (x, y) into point at (0x00, 0x20).
 // Return updated (success).
-fn ec_add_acc<H: CurveHooks>(memory: &mut [u8], x: &Fq, y: &Fq) -> Result<(), String> {
+fn ec_add_acc<H: CurveHooks>(memory: &mut [u8], x: &EVMWord, y: &EVMWord) -> Result<(), String> {
     let vka_end = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to load vka_end from memory."),
     );
@@ -1103,16 +1149,9 @@ fn ec_add_acc<H: CurveHooks>(memory: &mut [u8], x: &Fq, y: &Fq) -> Result<(), St
     let point1 = read_g1::<H>(memory, vka_end as usize)
         .map_err(|e| format!("ec_add_acc was unable to read G1 point from memory. Cause: {e}"))?
         .into_group();
-    let point2 = if *x == Fq::ZERO && *y == Fq::ZERO {
-        G1::zero()
-    } else {
-        G1::<H>::new_unchecked(*x, *y)
-    };
-
-    // Validate point2
-    if !point2.is_on_curve() {
-        return Err("ec_add_acc encountered a point not in G1.".to_string());
-    }
+    // Rejects coordinates >= q and off-curve points, like the ecAdd precompile.
+    let point2 = read_g1_words::<H>(x, y)
+        .map_err(|e| format!("ec_add_acc encountered an invalid G1 point. Cause: {e}"))?;
 
     let res = (point1 + point2).into_affine();
 
@@ -1127,7 +1166,7 @@ fn ec_add_acc<H: CurveHooks>(memory: &mut [u8], x: &Fq, y: &Fq) -> Result<(), St
 
 // Add (x, y) into point at (0x80, 0xa0).
 // Return updated (success).
-fn ec_add_tmp<H: CurveHooks>(memory: &mut [u8], x: &Fq, y: &Fq) -> Result<(), String> {
+fn ec_add_tmp<H: CurveHooks>(memory: &mut [u8], x: &EVMWord, y: &EVMWord) -> Result<(), String> {
     let vka_end = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to load vka_end from memory."),
     );
@@ -1135,16 +1174,9 @@ fn ec_add_tmp<H: CurveHooks>(memory: &mut [u8], x: &Fq, y: &Fq) -> Result<(), St
     let point1 = read_g1::<H>(memory, vka_end as usize + 0x80)
         .map_err(|e| format!("ec_add_tmp was unable to read G1 point from memory. Cause: {e}"))?
         .into_group();
-    let point2 = if *x == Fq::ZERO && *y == Fq::ZERO {
-        G1::zero()
-    } else {
-        G1::<H>::new_unchecked(*x, *y)
-    };
-
-    // Validate point2
-    if !point2.is_on_curve() {
-        return Err("ec_add_tmp encountered a point not in G1.".to_string());
-    }
+    // Rejects coordinates >= q and off-curve points, like the ecAdd precompile.
+    let point2 = read_g1_words::<H>(x, y)
+        .map_err(|e| format!("ec_add_tmp encountered an invalid G1 point. Cause: {e}"))?;
 
     let res = (point1 + point2).into_affine();
 
@@ -1185,6 +1217,16 @@ fn coeff_computations(
 ) -> Result<U256, VerifyError> {
     let coeff_len = lsb8(&coeff_len_data);
     let ret = coeff_len_data >> 8;
+
+    // coeff_data packs 3 * coeff_len 16-bit pointers into one word, so at most 5 points fit; past
+    // that Solidity decodes 0 pointers and computes garbage.
+    if coeff_len > 5 {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "coeff_len ({coeff_len}) exceeds the 5 points a coeff_data word can encode"
+            ),
+        });
+    }
 
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to load vka_end from memory."),
@@ -1259,9 +1301,32 @@ fn coeff_computations(
     Ok(ret)
 }
 
+// The proof evaluations, each of which the r_evals computation opens exactly once.
+struct ProofEvals<'a> {
+    raw_proof: &'a [u8],
+    remaining: usize,
+}
+
+impl ProofEvals<'_> {
+    fn load(&mut self, ptr: u32, context: &str) -> Result<Fr, VerifyError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| VerifyError::KeyError {
+                message: "r_evals computation reads more evaluations than the proof holds"
+                    .to_string(),
+            })?;
+        load_from_proof(self.raw_proof, ptr)
+            .map(|word| word.into_fr())
+            .map_err(|e| VerifyError::InvalidProofError {
+                message: format!("{context}. Cause: {e}"),
+            })
+    }
+}
+
 fn r_evals_computation(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     rot_len: u32,
     r_evals_data_ptr: u32,
     zeta: Fr,
@@ -1280,7 +1345,7 @@ fn r_evals_computation(
         0x20 => {
             let (ret0, ret1) = single_rot_set(
                 memory,
-                raw_proof,
+                evals,
                 r_evals_data,
                 r_evals_data_ptr,
                 num_words,
@@ -1293,7 +1358,7 @@ fn r_evals_computation(
         _ => {
             let (ret0, ret1) = multi_rot_set(
                 memory,
-                raw_proof,
+                evals,
                 r_evals_data,
                 r_evals_data_ptr,
                 num_words,
@@ -1309,7 +1374,7 @@ fn r_evals_computation(
 #[allow(clippy::too_many_arguments)]
 fn single_rot_set(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     mut r_evals_data: U256,
     mut ptr: u32,
     num_words: u32,
@@ -1323,12 +1388,7 @@ fn single_rot_set(
         })?
         .into_fr();
     let mut r_eval = Fr::ZERO;
-    r_eval += coeff
-        * load_from_proof(raw_proof, lsb16(&r_evals_data) as u32)
-            .map_err(|e| VerifyError::InvalidProofError {
-                message: format!("single_rot_set failed. Cause: {e}"),
-            })?
-            .into_fr();
+    r_eval += coeff * evals.load(lsb16(&r_evals_data) as u32, "single_rot_set failed")?;
     r_evals_data >>= 16;
     r_eval *= zeta;
     r_eval += coeff * quotient_eval;
@@ -1340,11 +1400,7 @@ fn single_rot_set(
                 for _ in 0..eval_group_len {
                     r_eval = r_eval * zeta
                         + coeff
-                            * load_from_proof(raw_proof, (lsb16(&r_evals_data)) as u32)
-                                .map_err(|e| VerifyError::InvalidProofError {
-                                    message: format!("single_rot_set failed. Cause: {e}"),
-                                })?
-                                .into_fr();
+                            * evals.load(lsb16(&r_evals_data) as u32, "single_rot_set failed")?;
                     r_evals_data >>= 16;
                 }
             } else {
@@ -1352,13 +1408,8 @@ fn single_rot_set(
                 r_evals_data >>= 16;
                 let mptr_end = lsb16(&r_evals_data);
                 while mptr_end < mptr {
-                    r_eval = r_eval * zeta
-                        + coeff
-                            * load_from_proof(raw_proof, mptr as u32)
-                                .map_err(|e| VerifyError::InvalidProofError {
-                                    message: format!("single_rot_set failed. Cause: {e}"),
-                                })?
-                                .into_fr();
+                    r_eval =
+                        r_eval * zeta + coeff * evals.load(mptr as u32, "single_rot_set failed")?;
                     mptr -= 0x20;
                 }
                 r_evals_data >>= 16;
@@ -1378,7 +1429,7 @@ fn single_rot_set(
 #[allow(clippy::too_many_arguments)]
 fn multi_rot_set(
     memory: &mut [u8],
-    raw_proof: &[u8],
+    evals: &mut ProofEvals,
     mut r_evals_data: U256,
     mut ptr: u32,
     num_words: u32,
@@ -1386,6 +1437,11 @@ fn multi_rot_set(
     zeta: Fr,
     coeff_ptr: u32,
 ) -> Result<(Fr, usize), VerifyError> {
+    if rot_len == 0 {
+        return Err(VerifyError::KeyError {
+            message: "zero rot_len in VKA metadata".to_string(),
+        });
+    }
     let mut r_eval = Fr::ZERO;
     for i in 0..num_words {
         while !r_evals_data.is_zero() {
@@ -1395,11 +1451,10 @@ fn multi_rot_set(
                         message: format!("multi_rot_set failed to load from memory. Cause: {e}"),
                     })?
                     .into_fr()
-                    * load_from_proof(raw_proof, lsb16(&r_evals_data) as u32)
-                        .map_err(|e| VerifyError::InvalidProofError {
-                            message: format!("multi_rot_set failed to load from proof. Cause: {e}"),
-                        })?
-                        .into_fr();
+                    * evals.load(
+                        lsb16(&r_evals_data) as u32,
+                        "multi_rot_set failed to load from proof",
+                    )?;
                 r_evals_data >>= 16;
             }
             // Only on the last index do we NOT execute this if block.
@@ -1420,6 +1475,56 @@ fn multi_rot_set(
     Ok((r_eval, ptr as usize))
 }
 
+// BDFG21 pairs each queried commitment once, and each has an evaluation in the proof except the
+// quotient point.
+fn charge_points(remaining_points: &mut usize, n: usize) -> Result<(), VerifyError> {
+    *remaining_points = remaining_points
+        .checked_sub(n)
+        .ok_or_else(|| VerifyError::KeyError {
+            message: "pairing input uses more points than the proof has evaluations".to_string(),
+        })?;
+    Ok(())
+}
+
+// Charges and returns the number of commitments in an MSM whose points run from mptr down to
+// mptr_end. A reversed range would wrap into a huge scalar vector.
+fn charge_msm(
+    remaining_points: &mut usize,
+    mptr: usize,
+    mptr_end: usize,
+) -> Result<usize, VerifyError> {
+    let d = mptr
+        .checked_sub(mptr_end)
+        .ok_or_else(|| VerifyError::KeyError {
+            message: format!("MSM range end (0x{mptr_end:x}) is above its start (0x{mptr:x})"),
+        })?;
+    // Commitments are 0x40 apart; Yul would round an unaligned range up.
+    if !d.is_multiple_of(0x40) {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "MSM range from 0x{mptr:x} to 0x{mptr_end:x} is not a multiple of 0x40"
+            ),
+        });
+    }
+    let num_commitments = d / 0x40 + 1;
+    charge_points(remaining_points, (num_commitments - 1).max(1))?;
+    Ok(num_commitments)
+}
+
+// A pair of commitments costs two points, except at the quotient (ptr_loc 0x02).
+fn charge_commitment(
+    remaining_points: &mut usize,
+    ptr_loc: usize,
+    comm_len: usize,
+) -> Result<(), VerifyError> {
+    let points = if ptr_loc != 0x02 && comm_len == 2 {
+        2
+    } else {
+        1
+    };
+    charge_points(remaining_points, points)
+}
+
 // Initial phase of computations in preparation for the pairing check.
 fn pairing_input_computations_first<H: CurveHooks>(
     memory: &mut [u8],
@@ -1428,6 +1533,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
     mut pcs_ptr: u32,
     mut data: U256,
     theta_mptr: u32,
+    remaining_points: &mut usize,
 ) -> Result<(), VerifyError> {
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to read fmp from memory at this point."),
@@ -1470,7 +1576,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1510,7 +1616,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1557,6 +1663,7 @@ fn pairing_input_computations_first<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
+                    charge_commitment(remaining_points, ptr_loc, comm_len)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load scalar from memory. Cause: {e}") })?.into_fr();
@@ -1565,12 +1672,8 @@ fn pairing_input_computations_first<H: CurveHooks>(
                                     "pairing_input_computations_first failed. Cause: {e}"
                                 ),
                             })?;
-                            let x = Fq::from_be_bytes_mod_order(
-                                &mload(memory, lsb16(&data) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?,
-                            );
+                            let x = mload(memory, lsb16(&data) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?;
+                            let y = mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?;
                             ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!(
                                     "pairing_input_computations_first failed. Cause: {e}"
@@ -1584,12 +1687,8 @@ fn pairing_input_computations_first<H: CurveHooks>(
                                         "pairing_input_computations_first failed. Cause: {e}"
                                     ),
                                 })?;
-                                let x = Fq::from_be_bytes_mod_order(
-                                    &mload(memory, lsb16(&data) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?,
-                                );
-                                let y = Fq::from_be_bytes_mod_order(
-                                    &mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?,
-                                );
+                                let x = mload(memory, lsb16(&data) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?;
+                                let y = mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?;
                                 ec_add_acc::<H>(memory, &x, &y).map_err(|e| {
                                     VerifyError::KeyError {
                                         message: format!(
@@ -1607,12 +1706,8 @@ fn pairing_input_computations_first<H: CurveHooks>(
                                     "pairing_input_computations_first failed. Cause: {e}"
                                 ),
                             })?;
-                            let x = Fq::from_be_bytes_mod_order(
-                                &load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate x from the proof. Cause: {e}") })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate y from the proof. Cause: {e}") })?,
-                            );
+                            let x = load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate x from the proof. Cause: {e}") })?;
+                            let y = load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate y from the proof. Cause: {e}") })?;
                             ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!(
                                     "pairing_input_computations_first failed. Cause: {e}"
@@ -1626,12 +1721,8 @@ fn pairing_input_computations_first<H: CurveHooks>(
                                         "pairing_input_computations_first failed. Cause: {e}"
                                     ),
                                 })?;
-                                let x = Fq::from_be_bytes_mod_order(
-                                    &load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate x from the proof. Cause: {e}") })?,
-                                );
-                                let y = Fq::from_be_bytes_mod_order(
-                                    &load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate y from the proof. Cause: {e}") })?,
-                                );
+                                let x = load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate x from the proof. Cause: {e}") })?;
+                                let y = load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| VerifyError::InvalidProofError { message: format!("pairing_input_computations_first failed to load coordinate y from the proof. Cause: {e}") })?;
                                 ec_add_acc::<H>(memory, &x, &y).map_err(|e| {
                                     VerifyError::KeyError {
                                         message: format!(
@@ -1652,12 +1743,8 @@ fn pairing_input_computations_first<H: CurveHooks>(
                                 ),
                             })?;
 
-                            let x = Fq::from_be_bytes_mod_order(
-                                &mload(memory, theta_mptr + 0x260).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &mload(memory, theta_mptr + 0x280).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?,
-                            );
+                            let x = mload(memory, theta_mptr + 0x260).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate x from memory. Cause: {e}") })?;
+                            let y = mload(memory, theta_mptr + 0x280).map_err(|e| VerifyError::KeyError { message: format!("pairing_input_computations_first failed to load coordinate y from memory. Cause: {e}") })?;
                             ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!(
                                     "pairing_input_computations_first failed. Cause: {e}"
@@ -1695,6 +1782,7 @@ fn pairing_input_computations<H: CurveHooks>(
     mut pcs_ptr: u32,
     mut data: U256,
     theta_mptr: u32,
+    remaining_points: &mut usize,
 ) -> Result<(), VerifyError> {
     let fmp = u32_from_be_tail(
         &mload(memory, 0x40).expect("Should be able to read fmp from memory at this point."),
@@ -1736,7 +1824,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1776,7 +1864,7 @@ fn pairing_input_computations<H: CurveHooks>(
                             let mptr = lsb16(&data);
                             data >>= 16;
                             let mptr_end = lsb16(&data);
-                            let num_commitments = (mptr - mptr_end) / 0x40 + 1;
+                            let num_commitments = charge_msm(remaining_points, mptr, mptr_end)?;
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
 
                             let scalars: Vec<Fr> =
@@ -1823,18 +1911,15 @@ fn pairing_input_computations<H: CurveHooks>(
                     data >>= 16;
                 }
                 _ => {
+                    charge_commitment(remaining_points, ptr_loc, comm_len)?;
                     match ptr_loc {
                         0x00 => {
                             let s = mload(memory, theta_mptr + 0xa0).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load scalar from memory. Cause: {e}")} })?.into_fr();
                             ec_mul_tmp::<H>(memory, &s).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
-                            let x = Fq::from_be_bytes_mod_order(
-                                &mload(memory, lsb16(&data) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?,
-                            );
+                            let x = mload(memory, lsb16(&data) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?;
+                            let y = mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?;
                             ec_add_tmp::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
@@ -1846,12 +1931,8 @@ fn pairing_input_computations<H: CurveHooks>(
                                         "pairing_input_computations failed. Cause: {e}"
                                     ),
                                 })?;
-                                let x = Fq::from_be_bytes_mod_order(
-                                    &mload(memory, lsb16(&data) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?,
-                                );
-                                let y = Fq::from_be_bytes_mod_order(
-                                    &mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?,
-                                );
+                                let x = mload(memory, lsb16(&data) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?;
+                                let y = mload(memory, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?;
                                 ec_add_tmp::<H>(memory, &x, &y).map_err(|e| {
                                     VerifyError::KeyError {
                                         message: format!(
@@ -1867,12 +1948,8 @@ fn pairing_input_computations<H: CurveHooks>(
                             ec_mul_tmp::<H>(memory, &s).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
-                            let x = Fq::from_be_bytes_mod_order(
-                                &load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate x from the proof. Cause: {e}")} })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate y from the proof. Cause: {e}")} })?,
-                            );
+                            let x = load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate x from the proof. Cause: {e}")} })?;
+                            let y = load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate y from the proof. Cause: {e}")} })?;
                             ec_add_tmp::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
@@ -1884,13 +1961,9 @@ fn pairing_input_computations<H: CurveHooks>(
                                         "pairing_input_computations failed. Cause: {e}"
                                     ),
                                 })?;
-                                let x = Fq::from_be_bytes_mod_order(
-                                    &load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate x from the proof. Cause: {e}")} })?,
-                                );
-                                let y = Fq::from_be_bytes_mod_order(
-                                    &load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32)
-                                        .map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate y from the proof. Cause: {e}")} })?,
-                                );
+                                let x = load_from_proof(raw_proof, lsb16(&data) as u32).map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate x from the proof. Cause: {e}")} })?;
+                                let y = load_from_proof(raw_proof, lsb16(&(data >> 16)) as u32)
+                                        .map_err(|e| { VerifyError::InvalidProofError { message: format!("pairing_input_computations failed to load coordinate y from the proof. Cause: {e}")} })?;
                                 ec_add_tmp::<H>(memory, &x, &y).map_err(|e| {
                                     VerifyError::KeyError {
                                         message: format!(
@@ -1907,12 +1980,8 @@ fn pairing_input_computations<H: CurveHooks>(
                             ec_mul_tmp::<H>(memory, &s).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
-                            let x = Fq::from_be_bytes_mod_order(
-                                &mload(memory, theta_mptr + 0x260).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?,
-                            );
-                            let y = Fq::from_be_bytes_mod_order(
-                                &mload(memory, theta_mptr + 0x280).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?,
-                            );
+                            let x = mload(memory, theta_mptr + 0x260).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate x from memory. Cause: {e}")} })?;
+                            let y = mload(memory, theta_mptr + 0x280).map_err(|e| { VerifyError::KeyError { message: format!("pairing_input_computations failed to load coordinate y from memory. Cause: {e}")} })?;
                             ec_add_tmp::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                                 message: format!("pairing_input_computations failed. Cause: {e}"),
                             })?;
@@ -1995,6 +2064,17 @@ fn compute_lagrange_and_instance_evaluation(
         }
     })?;
 
+    // A 2^k-sized domain needs a primitive 2^k-th root of unity, which only exists up to
+    // the two-adicity of the scalar field.
+    if k > Fr::TWO_ADICITY {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "k ({k}) exceeds the two-adicity of the scalar field ({})",
+                Fr::TWO_ADICITY
+            ),
+        });
+    }
+
     let x = mload(memory, theta_mptr as u32 + 0x80)
         .map_err(|e| VerifyError::KeyError {
             message: format!(
@@ -2029,6 +2109,22 @@ fn compute_lagrange_and_instance_evaluation(
     let num_neg_lagranges = mload_u32(memory, 0x0480).map_err(|e| VerifyError::KeyError {
         message: format!("Unable to parse num_neg_lagranges from VKA as an u32. Cause: {e}"),
     })?;
+
+    // num_neg_lagranges is halo2's blinding_factors + 1, i.e. max(3, max_advice_queries) + 3, and
+    // max_advice_queries cannot exceed the number of evaluations read from the proof.
+    let num_evals = mload_u32(memory, (VKA_OFFSET + 0x60 + MEMORY_OFFSET) as u32).map_err(|e| {
+        VerifyError::KeyError {
+            message: format!("Unable to parse num_evals from VKA as an u32. Cause: {e}"),
+        }
+    })?;
+    let max_neg_lagranges = num_evals.max(3).saturating_add(3);
+    if !(6..=max_neg_lagranges).contains(&num_neg_lagranges) {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "num_neg_lagranges ({num_neg_lagranges}) outside the allowed range [6, {max_neg_lagranges}]"
+            ),
+        });
+    }
 
     let mut mptr_end = mptr + 32 * (num_instances + num_neg_lagranges) as usize;
     if num_instances == 0 {
@@ -2410,7 +2506,7 @@ fn perform_lookup_computations(
             }
             0x1 => {
                 let bytes = mload(memory, theta_mptr as u32 + 0x40).map_err(|e| VerifyError::KeyError { message: format!("perform_lookup_computations was unable to read data from memory. Cause: {e}") })?;
-                memory[vka_end..vka_end + 0xa0].copy_from_slice(&bytes); // gamma
+                memory[vka_end + 0xa0..vka_end + 0xa0 + 0x20].copy_from_slice(&bytes); // gamma
 
                 while evals_ptr < end_ptr as usize {
                     (evals_ptr, table, quotient_eval_numer) =
@@ -2527,8 +2623,8 @@ fn compute_quotient_commitment<H: CurveHooks>(
             message: format!("compute_quotient_commitment failed. Cause: {e}"),
         })?;
 
-        let x = Fq::from_be_bytes_mod_order(&load_from_proof(raw_proof, cptr).map_err(|e| VerifyError::InvalidProofError { message: format!("Unable to read x coordinate from proof during the quotient commitment computation phase. Cause: {e}") })?);
-        let y = Fq::from_be_bytes_mod_order(&load_from_proof(raw_proof, cptr + 0x20).map_err(|e| VerifyError::InvalidProofError { message: format!("Unable to read y coordinate from proof during the quotient commitment computation phase. Cause: {e}") })?);
+        let x = load_from_proof(raw_proof, cptr).map_err(|e| VerifyError::InvalidProofError { message: format!("Unable to read x coordinate from proof during the quotient commitment computation phase. Cause: {e}") })?;
+        let y = load_from_proof(raw_proof, cptr + 0x20).map_err(|e| VerifyError::InvalidProofError { message: format!("Unable to read y coordinate from proof during the quotient commitment computation phase. Cause: {e}") })?;
         ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
             message: format!("compute_quotient_commitment failed. Cause: {e}"),
         })?;
@@ -2825,6 +2921,7 @@ fn perform_r_evals_computations(
     theta_mptr: usize,
     mut pcs_ptr: usize,
     mut coeff_ptr: usize,
+    num_evals: usize,
 ) -> Result<usize, VerifyError> {
     let mut r_evals_meta_data = mload(memory, pcs_ptr as u32)
         .map_err(|e| VerifyError::KeyError {
@@ -2850,13 +2947,17 @@ fn perform_r_evals_computations(
             message: format!("Unable to load quotient_eval from memory. Cause: {e}"),
         })?
         .into_fr();
+    let mut evals = ProofEvals {
+        raw_proof,
+        remaining: num_evals,
+    };
     let mut not_first = false;
     let mut r_eval: Fr;
     while i < end_ptr_packed_lens {
         while !r_evals_meta_data.is_zero() {
             (r_eval, pcs_ptr) = r_evals_computation(
                 memory,
-                raw_proof,
+                &mut evals,
                 lsb8(&r_evals_meta_data) as u32,
                 pcs_ptr as u32,
                 zeta,
@@ -3035,6 +3136,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     vka_end: usize,
     theta_mptr: usize,
     mut pcs_ptr: usize,
+    num_evals: usize,
 ) -> Result<(), VerifyError> {
     let mut nu = mload(memory, theta_mptr as u32 + 0xC0)
         .map_err(|e| VerifyError::KeyError {
@@ -3062,11 +3164,14 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     let mut i = pcs_ptr;
     pcs_ptr = end_ptr_packed_lens;
     let mut first = true;
+    let mut remaining_points = num_evals + 1;
 
     while i < end_ptr_packed_lens {
         while !pairing_input_meta_data.is_zero() {
             let len = lsb8(&pairing_input_meta_data);
             pairing_input_meta_data >>= 8;
+            // Each set's last commitment, and its ec_mul_tmp
+            charge_points(&mut remaining_points, 1)?;
             if first {
                 first = false;
                 let data = mload(memory, pcs_ptr as u32).map_err(|e| VerifyError::KeyError {
@@ -3079,6 +3184,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
                     pcs_ptr as u32,
                     data,
                     theta_mptr as u32,
+                    &mut remaining_points,
                 )?;
                 pcs_ptr += len;
                 continue;
@@ -3093,6 +3199,7 @@ fn perform_pairing_input_computations<H: CurveHooks>(
                 pcs_ptr as u32,
                 data,
                 theta_mptr as u32,
+                &mut remaining_points,
             )?;
             pcs_ptr += len;
             let s = mload(memory, set_coeff as u32).map_err(|e| VerifyError::KeyError {
@@ -3102,20 +3209,20 @@ fn perform_pairing_input_computations<H: CurveHooks>(
                 message: format!("perform_pairing_input_computations failed. Cause: {e}"),
             })?;
             set_coeff += 0x20;
-            let x = Fq::from_be_bytes_mod_order(&mload(memory, 0x80 + vka_end as u32).map_err(
+            let x = mload(memory, 0x80 + vka_end as u32).map_err(
                 |e| VerifyError::KeyError {
                     message: format!(
                         "perform_pairing_input_computations was unable to load x from memory during perform_pairing_input_computations. Cause: {e}"
                     ),
                 },
-            )?);
-            let y = Fq::from_be_bytes_mod_order(&mload(memory, 0xa0 + vka_end as u32).map_err(
+            )?;
+            let y = mload(memory, 0xa0 + vka_end as u32).map_err(
                 |e| VerifyError::KeyError {
                     message: format!(
                         "perform_pairing_input_computationswas unable to load y from memory during perform_pairing_input_computations. Cause: {e}"
                     ),
                 },
-            )?);
+            )?;
             ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
                 message: format!("perform_pairing_input_computations failed. Cause: {e}"),
             })?;
@@ -3161,20 +3268,16 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     ec_mul_tmp::<H>(memory, &s).map_err(|e| VerifyError::KeyError {
         message: format!("perform_pairing_input_computations failed. Cause: {e}"),
     })?;
-    let x = Fq::from_be_bytes_mod_order(&mload(memory, 0x80 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load x from memory during perform_pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
-    let y = Fq::from_be_bytes_mod_order(&mload(memory, 0xa0 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load y from memory during perform_pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
+    let x = mload(memory, 0x80 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load x from memory during perform_pairing_input_computations. Cause: {e}"
+        ),
+    })?;
+    let y = mload(memory, 0xa0 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load y from memory during perform_pairing_input_computations. Cause: {e}"
+        ),
+    })?;
     ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
         message: format!("perform_pairing_input_computations failed. Cause: {e}"),
     })?;
@@ -3218,20 +3321,16 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     })?;
     ec_points_cptr_packed >>= 16;
 
-    let x = Fq::from_be_bytes_mod_order(&mload(memory, 0x80 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load x from memory during pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
-    let y = Fq::from_be_bytes_mod_order(&mload(memory, 0xa0 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load y from memory during pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
+    let x = mload(memory, 0x80 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load x from memory during pairing_input_computations. Cause: {e}"
+        ),
+    })?;
+    let y = mload(memory, 0xa0 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load y from memory during pairing_input_computations. Cause: {e}"
+        ),
+    })?;
     ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
         message: format!("perform_pairing_input_computations failed. Cause: {e}"),
     })?;
@@ -3266,20 +3365,16 @@ fn perform_pairing_input_computations<H: CurveHooks>(
     ec_mul_tmp::<H>(memory, &s).map_err(|e| VerifyError::KeyError {
         message: format!("perform_pairing_input_computations failed. Cause: {e}"),
     })?;
-    let x = Fq::from_be_bytes_mod_order(&mload(memory, 0x80 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load x from memory during pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
-    let y = Fq::from_be_bytes_mod_order(&mload(memory, 0xa0 + vka_end as u32).map_err(|e| {
-        VerifyError::KeyError {
-            message: format!(
-                "Unable to load y from memory during pairing_input_computations. Cause: {e}"
-            ),
-        }
-    })?);
+    let x = mload(memory, 0x80 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load x from memory during pairing_input_computations. Cause: {e}"
+        ),
+    })?;
+    let y = mload(memory, 0xa0 + vka_end as u32).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to load y from memory during pairing_input_computations. Cause: {e}"
+        ),
+    })?;
     ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
         message: format!("perform_pairing_input_computations failed. Cause: {e}"),
     })?;
@@ -3319,6 +3414,7 @@ fn compute_pairing_lhs_and_rhs<H: CurveHooks>(
     raw_proof: &[u8],
     vka_end: usize,
     theta_mptr: usize,
+    num_evals: usize,
 ) -> Result<(), VerifyError> {
     let mut pcs_ptr =
         mload_u32(memory, 0x03a0 + VKA_OFFSET as u32 + MEMORY_OFFSET as u32).map_err(|e| {
@@ -3332,12 +3428,15 @@ fn compute_pairing_lhs_and_rhs<H: CurveHooks>(
     pcs_ptr = perform_vanishing_computations(memory, vka_end, theta_mptr, pcs_ptr)?;
     pcs_ptr = perform_coeff_computations(memory, pcs_ptr)?;
     pcs_ptr = perform_normalized_coeff_computations(memory, vka_end, pcs_ptr)?;
-    pcs_ptr =
-        perform_r_evals_computations(memory, raw_proof, vka_end, theta_mptr, pcs_ptr, coeff_ptr)?;
+    pcs_ptr = perform_r_evals_computations(
+        memory, raw_proof, vka_end, theta_mptr, pcs_ptr, coeff_ptr, num_evals,
+    )?;
     pcs_ptr = perform_coeff_sums_computation(memory, vka_end, pcs_ptr)?;
     pcs_ptr = perform_r_eval_computation(memory, vka_end, theta_mptr, pcs_ptr)?;
 
-    perform_pairing_input_computations::<H>(memory, raw_proof, vka_end, theta_mptr, pcs_ptr)?;
+    perform_pairing_input_computations::<H>(
+        memory, raw_proof, vka_end, theta_mptr, pcs_ptr, num_evals,
+    )?;
 
     Ok(())
 }
@@ -3393,6 +3492,9 @@ fn random_linear_combine_with_accumulator<H: CurveHooks>(
         memory[(vka_end + 0xe0)..(vka_end + 0x100)].copy_from_slice(&bytes);
 
         // let challenge := mod(keccak256(vka_end, add(0x100, vka_end)), R)
+        // the following is the faithful translation of the solidity code, which is broken.
+        // This code might panic; it is unreachable anyway for the time being (no has_accumulator),
+        // and also we do not introduce hacky workarounds for erroneous upstream code.
         let challenge = {
             let start = vka_end;
             let end = vka_end + 0x100 + vka_end;
@@ -3407,20 +3509,16 @@ fn random_linear_combine_with_accumulator<H: CurveHooks>(
         ec_mul_acc::<H>(memory, &challenge).map_err(|e| VerifyError::KeyError {
             message: format!("random_linear_combine_with_accumulator failed. Cause: {e}"),
         })?;
-        let x = Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x2c0).map_err(
-            |e| VerifyError::KeyError {
-                message: format!(
-                    "Unable to load x from memory during random linear combine phase. Cause: {e}"
-                ),
-            },
-        )?);
-        let y = Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x2e0).map_err(
-            |e| VerifyError::KeyError {
-                message: format!(
-                    "Unable to load y from memory during random linear combine phase. Cause: {e}"
-                ),
-            },
-        )?);
+        let x = mload(memory, theta_mptr as u32 + 0x2c0).map_err(|e| VerifyError::KeyError {
+            message: format!(
+                "Unable to load x from memory during random linear combine phase. Cause: {e}"
+            ),
+        })?;
+        let y = mload(memory, theta_mptr as u32 + 0x2e0).map_err(|e| VerifyError::KeyError {
+            message: format!(
+                "Unable to load y from memory during random linear combine phase. Cause: {e}"
+            ),
+        })?;
         ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
             message: format!("random_linear_combine_with_accumulator failed. Cause: {e}"),
         })?;
@@ -3459,20 +3557,16 @@ fn random_linear_combine_with_accumulator<H: CurveHooks>(
         ec_mul_acc::<H>(memory, &challenge).map_err(|e| VerifyError::KeyError {
             message: format!("random_linear_combine_with_accumulator failed. Cause: {e}"),
         })?;
-        let x = Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x300).map_err(
-            |e| VerifyError::KeyError {
-                message: format!(
-                    "Unable to load x from memory during random linear combine phase. Cause: {e}"
-                ),
-            },
-        )?);
-        let y = Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x320).map_err(
-            |e| VerifyError::KeyError {
-                message: format!(
-                    "Unable to load y from memory during random linear combine phase. Cause: {e}"
-                ),
-            },
-        )?);
+        let x = mload(memory, theta_mptr as u32 + 0x300).map_err(|e| VerifyError::KeyError {
+            message: format!(
+                "Unable to load x from memory during random linear combine phase. Cause: {e}"
+            ),
+        })?;
+        let y = mload(memory, theta_mptr as u32 + 0x320).map_err(|e| VerifyError::KeyError {
+            message: format!(
+                "Unable to load y from memory during random linear combine phase. Cause: {e}"
+            ),
+        })?;
         ec_add_acc::<H>(memory, &x, &y).map_err(|e| VerifyError::KeyError {
             message: format!("random_linear_combine_with_accumulator failed. Cause: {e}"),
         })?;
@@ -3495,49 +3589,25 @@ fn random_linear_combine_with_accumulator<H: CurveHooks>(
 
 // Performs the final pairing check.
 fn pairing_check<H: CurveHooks>(memory: &mut [u8], theta_mptr: usize) -> Result<(), VerifyError> {
-    // LHS
-    let x =
-        Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x2c0).map_err(|e| {
-            VerifyError::KeyError {
-                message: format!(
-                    "Unable to read LHS.x from memory during pairing computation phase. Cause: {e}"
-                ),
-            }
-        })?);
-    let y =
-        Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x2e0).map_err(|e| {
-            VerifyError::KeyError {
-                message: format!(
-                    "Unable to read LHS.y from memory during pairing computation phase. Cause: {e}"
-                ),
-            }
-        })?);
-    let p_0 = G1::<H>::new(x, y);
-    // RHS
-    let x =
-        Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x300).map_err(|e| {
-            VerifyError::KeyError {
-                message: format!(
-                    "Unable to read RHS.x from memory during pairing computation phase. Cause: {e}"
-                ),
-            }
-        })?);
-    let y =
-        Fq::from_be_bytes_mod_order(&mload(memory, theta_mptr as u32 + 0x320).map_err(|e| {
-            VerifyError::KeyError {
-                message: format!(
-                    "Unable to read RHS.y from memory during pairing computation phase. Cause: {e}"
-                ),
-            }
-        })?);
-    let p_1 = G1::new(x, y);
+    // Rejects coordinates >= q and off-curve points, like the ecPairing precompile.
+    let p_0 = read_g1::<H>(memory, theta_mptr + 0x2c0).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to read LHS from memory during pairing computation phase. Cause: {e}"
+        ),
+    })?;
+    let p_1 = read_g1::<H>(memory, theta_mptr + 0x300).map_err(|e| VerifyError::KeyError {
+        message: format!(
+            "Unable to read RHS from memory during pairing computation phase. Cause: {e}"
+        ),
+    })?;
 
     let g1_points = [G1Prepared::from(p_0), G1Prepared::from(p_1)];
 
     let g2_x_1_index = 0x0200 + VKA_OFFSET + MEMORY_OFFSET;
     let data = &memory[g2_x_1_index..g2_x_1_index + 4 * 0x20];
-    let h1 = read_g2::<H>(data).expect("Parsing the SRS point should always work");
-    // TODO: VALIDATION REQUIRED!
+    let h1 = read_g2::<H>(data).map_err(|e| VerifyError::KeyError {
+        message: format!("Unable to parse the G2 SRS point from the VKA. Cause: {e}"),
+    })?;
     // mstore(add(0x40, vka_end), mload( {{ vk_const_offsets["g2_x_1"]|hex() }}))
     // mstore(add(0x60, vka_end), mload( {{ vk_const_offsets["g2_x_2"]|hex() }}))
     // mstore(add(0x80, vka_end), mload( {{ vk_const_offsets["g2_y_1"]|hex() }}))
@@ -3545,8 +3615,9 @@ fn pairing_check<H: CurveHooks>(memory: &mut [u8], theta_mptr: usize) -> Result<
 
     let neg_s_g2_x_1_index = 0x0280 + VKA_OFFSET + MEMORY_OFFSET;
     let data = &memory[neg_s_g2_x_1_index..neg_s_g2_x_1_index + 4 * 0x20];
-    let h2 = read_g2::<H>(data).expect("Parsing the SRS point should always work");
-    // TODO: VALIDATION REQUIRED!
+    let h2 = read_g2::<H>(data).map_err(|e| VerifyError::KeyError {
+        message: format!("Unable to parse the neg_s G2 SRS point from the VKA. Cause: {e}"),
+    })?;
     // mstore(add(0x100, vka_end), mload( {{ vk_const_offsets["neg_s_g2_x_1"]|hex() }}))
     // mstore(add(0x120, vka_end), mload( {{ vk_const_offsets["neg_s_g2_x_2"]|hex() }}))
     // mstore(add(0x140, vka_end), mload( {{ vk_const_offsets["neg_s_g2_y_1"]|hex() }}))
@@ -3568,6 +3639,8 @@ fn pairing_check<H: CurveHooks>(memory: &mut [u8], theta_mptr: usize) -> Result<
 fn initialize_memory(
     memory: &mut Vec<u8>,
     vka_end: usize,
+    proof_len: usize,
+    num_pubs: usize,
 ) -> Result<(usize, usize, usize, usize, u64, U256), VerifyError> {
     // copy the vka_digest to the vka_end location
     memory.extend_from_slice(
@@ -3575,15 +3648,33 @@ fn initialize_memory(
     );
 
     // let proof_cptr := proof.offset
-    let challenge_mptr = vka_end
-        + mload_u32(memory, (VKA_OFFSET + 0xc0) as u32).map_err(|e| VerifyError::KeyError {
-            message: format!("Unable to parse fsm as u32. Cause: {e}").to_string(),
-        })? as usize;
+    let fsm = mload_u32(memory, (VKA_OFFSET + 0xc0) as u32).map_err(|e| VerifyError::KeyError {
+        message: format!("Unable to parse fsm as u32. Cause: {e}"),
+    })? as usize;
+    // fsm reserves scratch above vka_end: the transcript (digest, instances, proof), or scratch the
+    // VKA reaches through 16-bit pointers. More is unaddressable, and only grows memory.
+    let max_fsm = (0x10000 + 0x20).max(0x20 + 0x20 * num_pubs + proof_len);
+    if fsm > max_fsm {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "fsm (0x{fsm:x}) exceeds the 0x{max_fsm:x} bytes of addressable scratch"
+            ),
+        });
+    }
+    let challenge_mptr = vka_end + fsm;
     // Set the theta_mptr (vk_mptr + vk_len + challenges_length)
-    let theta_mptr = challenge_mptr
-        + mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
-            message: format!("Unable to compute theta_mptr as u32. Cause: {e}").to_string(),
+    let challenges_length =
+        mload_u32(memory, (VKA_OFFSET + 0x0120) as u32).map_err(|e| VerifyError::KeyError {
+            message: format!("Unable to parse challenges_length as u32. Cause: {e}"),
         })? as usize;
+    if !challenges_length.is_multiple_of(0x20) || challenges_length > MAX_USER_CHALLENGES * 0x20 {
+        return Err(VerifyError::KeyError {
+            message: format!(
+                "challenges_length (0x{challenges_length:x}) must be a multiple of 0x20 holding at most {MAX_USER_CHALLENGES} challenges"
+            ),
+        });
+    }
+    let theta_mptr = challenge_mptr + challenges_length;
 
     let challenge_len_ptr = VKA_OFFSET + MEMORY_OFFSET + 0x420;
     let mut challenge_len_data = mload(memory, challenge_len_ptr as u32)
@@ -3595,13 +3686,14 @@ fn initialize_memory(
 
     challenge_len_data >>= 8;
     // num_evals is defined as u64 in order to be able to fit all possible u32 values
-    let num_evals = u64::from(
-        0x20 * mload_u32(memory, 0x60 + (VKA_OFFSET + MEMORY_OFFSET) as u32).map_err(|e| {
-            VerifyError::KeyError {
-                message: format!("Unable to read num_evals as u32. Cause: {e}").to_string(),
-            }
-        })?,
-    );
+    let num_evals = 0x20
+        * u64::from(
+            mload_u32(memory, 0x60 + (VKA_OFFSET + MEMORY_OFFSET) as u32).map_err(|e| {
+                VerifyError::KeyError {
+                    message: format!("Unable to read num_evals as u32. Cause: {e}").to_string(),
+                }
+            })?,
+        );
 
     Ok((
         theta_mptr,
@@ -3621,7 +3713,13 @@ fn read_evaluations(
     mut hash_mptr: usize,
     num_evals: u64,
 ) -> Result<(usize, usize), VerifyError> {
-    let proof_cptr_end = proof_cptr + num_evals as usize; // num_evals
+    // usize is 32 bits on wasm, where `num_evals as usize` would silently truncate.
+    let proof_cptr_end = usize::try_from(num_evals)
+        .ok()
+        .and_then(|n| proof_cptr.checked_add(n))
+        .ok_or(VerifyError::InvalidProofError {
+            message: format!("Evaluations section length ({num_evals}) is not addressable."),
+        })?;
     while proof_cptr < proof_cptr_end {
         let eval: EVMWord = load_from_proof(raw_proof, proof_cptr as u32).map_err(|e| {
             VerifyError::InvalidProofError {
@@ -3643,6 +3741,16 @@ fn read_evaluations(
     Ok((proof_cptr, hash_mptr))
 }
 
+// The phases squeeze the user challenges, then theta, beta, gamma, y and x, up to challenge_end.
+fn check_challenge_room(challenge_mptr: usize, challenge_end: usize) -> Result<(), VerifyError> {
+    if challenge_mptr >= challenge_end {
+        return Err(VerifyError::KeyError {
+            message: "VKA phases squeeze more challenges than challenges_length allows".to_string(),
+        });
+    }
+    Ok(())
+}
+
 // Read instances and witness commitments and generate challenges.
 // Returns updated: (hash_mptr, proof_cptr, challenge_mptr)
 #[allow(clippy::too_many_arguments)]
@@ -3655,6 +3763,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
     mut hash_mptr: usize,
     mut proof_cptr: usize,
     mut challenge_mptr: usize,
+    challenge_end: usize,
     mut challenge_len_ptr: usize,
     mut challenge_len_data: U256,
 ) -> Result<(usize, usize, usize), VerifyError> {
@@ -3684,6 +3793,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
             }
 
             // Generate challenges
+            check_challenge_room(challenge_mptr, challenge_end)?;
             (challenge_mptr, hash_mptr) =
                 squeeze_challenge(memory, vka_end, challenge_mptr, hash_mptr).map_err(|_| {
                     VerifyError::OtherError {
@@ -3695,6 +3805,7 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
             let num_challenges = lsb8(&challenge_len_data);
             challenge_len_data >>= 8;
             for _ in 1..num_challenges {
+                check_challenge_room(challenge_mptr, challenge_end)?;
                 challenge_mptr =
                     squeeze_challenge_cont(memory, vka_end, challenge_mptr).map_err(|_| {
                         VerifyError::OtherError {
@@ -3710,6 +3821,15 @@ fn read_instances_and_witness_commitments_and_generate_challenges<H: CurveHooks>
             .into_u256();
     }
 
+    // Solidity does not revert on too few: theta..x would be read from stale slots, so the
+    // transcript diverges and no honest proof can verify.
+    if challenge_mptr != challenge_end {
+        return Err(VerifyError::KeyError {
+            message: "VKA phases squeeze fewer challenges than challenges_length requires"
+                .to_string(),
+        });
+    }
+
     Ok((hash_mptr, proof_cptr, challenge_mptr))
 }
 
@@ -3721,7 +3841,7 @@ fn read_bdfg21_batch_opening_proof_and_generate_challenges<H: CurveHooks>(
     mut challenge_mptr: usize,
     mut hash_mptr: usize,
     mut proof_cptr: usize,
-) -> Result<(), VerifyError> {
+) -> Result<usize, VerifyError> {
     // zeta
     (challenge_mptr, hash_mptr) = squeeze_challenge(memory, vka_end, challenge_mptr, hash_mptr)
         .map_err(|_| VerifyError::OtherError {
@@ -3748,9 +3868,9 @@ fn read_bdfg21_batch_opening_proof_and_generate_challenges<H: CurveHooks>(
         })?;
 
     // W'
-    _ = write_ec_point_into_memory::<H>(raw_proof, memory, proof_cptr, hash_mptr)?;
+    (proof_cptr, _) = write_ec_point_into_memory::<H>(raw_proof, memory, proof_cptr, hash_mptr)?;
 
-    Ok(())
+    Ok(proof_cptr)
 }
 
 // Read accumulator from instances
